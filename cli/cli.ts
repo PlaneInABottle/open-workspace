@@ -28,14 +28,24 @@ import {
 } from "./join"
 import { doctor, formatDoctor, formatIdentity, doctorIdentity } from "./doctor"
 import { findLast, formatLast, readLog } from "./last"
+import {
+  DEFAULT_GROUP_LIMIT,
+  formatRepeats,
+  formatRetries,
+  MAX_GROUP_LIMIT,
+  parseShellRows,
+  repeats,
+  retries,
+  toGroupsJson,
+} from "./repeats"
 import { buildTree, formatTree, loadTreeRecords, treeIds } from "./tree"
 
-export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "version"] as const
+export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "version"] as const
 export type Command = (typeof COMMANDS)[number]
 
-/** The three `--since` readers (single source for help + the fail-loud
- * cross-verb guard below; the help-coverage test derives from this). */
-export const SINCE_READERS = ["sessions", "show", "reads", "last"] as const
+/** The `--since` readers (single source for help + the fail-loud cross-verb
+ * guard below; the help-coverage test derives from this). */
+export const SINCE_READERS = ["sessions", "show", "reads", "last", "repeats", "retries"] as const
 const ALIASES: Record<string, Command> = { list: "sessions" }
 
 const VALUE_FLAGS = new Set(["--db", "--log", "--since", "--dir", "--kind", "--tool", "--show", "--bytes", "-n"])
@@ -66,11 +76,13 @@ export const helpText = (): string =>
     "  reads [session] [--since]     read summary",
     "  last <pattern> [-n K] [--failed] [--since] [--dir]",
     "                                latest successful command matching <pattern> (re-runnable)",
+    "  repeats [--since] [--dir] [-n K]   repeated commands: groups by exact command text, ordered by recorded time",
+    "  retries [--since] [--dir] [-n K]   command groups that failed and later succeeded (fail→success)",
     "  version [--json]  installed build identity: version + sidecar sha/time (read-only)",
     "",
     "general: --db <path> --log <path> --json --help --version",
     `  --since  window: ${SINCE_TOKENS} (${SINCE_READERS.join("/")})`,
-    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/version",
+    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/repeats/retries/version",
     "exit: 0 ok, 1 structural error, 2 usage error",
     "",
     "example: ow show <session> --tree --since 1d",
@@ -109,6 +121,22 @@ export const VERB_HELP: Record<string, string[]> = {
     "       --since 30m|3h|1d|1w, --dir <path> (cwd prefix), --log <path>",
     "exits: 0 match, 1 no match / unreadable log, 2 usage",
     "example: ow last 'docker compose' -n 3",
+  ],
+  repeats: [
+    "the log only (no DB): groups shell records by the exact command text, across worktrees and directories",
+    "prints one block per group: Nx  <dur>  fail <f>  <primaryWorkdir>[ +N dirs] and the masked command below it (untimed when no duration was recorded)",
+    "ordered by recorded time total (desc), then count (desc), then command (asc)",
+    "flags: -n <K> groups (default 10, max 100), --since 30m|3h|1d|1w, --dir <path> (workdir filter), --log <path>, --json",
+    "exits: 0 ok, 1 unreadable log, 2 usage",
+    "example: ow repeats --since 5d -n 5",
+  ],
+  retries: [
+    "command groups with at least one failure followed by a later success (timestamps; equal timestamps keep log order)",
+    "prints the same block shape plus a recovered line: transitions (fail→success), failures, successes, first failure, first success after",
+    "ordered by transitions (desc), then failures (desc), then command (asc)",
+    "flags: -n <K> groups (default 10, max 100), --since 30m|3h|1d|1w, --dir <path> (workdir filter), --log <path>, --json",
+    "exits: 0 ok, 1 unreadable log, 2 usage",
+    "example: ow retries --since 5d -n 3",
   ],
   version: [
     "flags: --json",
@@ -396,6 +424,57 @@ export const run = async (argv: string[]): Promise<number> => {
       return 1
     }
     console.log(formatLast(matches, failed))
+    return 0
+  }
+
+  // repeats/retries read the shell log only (no intent DB, no session store):
+  // dispatch happens before session resolution so a missing store can never
+  // fail them.
+  if (command === "repeats" || command === "retries") {
+    for (const key of Object.keys(flags)) {
+      if (!["-n", "--since", "--dir", "--json", "--log"].includes(key)) {
+        console.error(`ow: ${key} cannot be used with ${command}`)
+        return 2
+      }
+    }
+    if (positional !== undefined) {
+      console.error(`ow: ${command} takes no <session> argument (usage: ow ${command} [--since] [--dir] [-n K])`)
+      return 2
+    }
+    const countRaw = flag(flags, "-n") ?? String(DEFAULT_GROUP_LIMIT)
+    const count = Number(countRaw)
+    if (!/^\d+$/.test(countRaw) || count < 1) {
+      console.error(`ow: invalid -n: ${countRaw} (positive integer expected)`)
+      return 2
+    }
+    // Rendered list cap: asking for more is honored as far as the cap allows,
+    // and the clamp is stated on stderr (never a silent no-op).
+    const limit = Math.min(count, MAX_GROUP_LIMIT)
+    if (count > MAX_GROUP_LIMIT) warn(`-n ${count} capped to ${MAX_GROUP_LIMIT} (max groups)`)
+    const text = await readLog(logPath)
+    if (text === null) {
+      console.error(`ow: shell log unreadable (store: ${logPath})`)
+      return 1
+    }
+    const sinceRaw = flag(flags, "--since")
+    const sinceMs = parseSince(sinceRaw)
+    const now = Date.now()
+    const window = sinceWindow(sinceRaw, sinceMs, now)
+    if (window !== null) {
+      warn(windowNotice(window))
+      // A window reaching past the retained store would read as "no repeats"
+      // when the ring cap, not the shell history, is the limit.
+      const coverage = logCoverage(await readLogBounds(logPath), sinceMs, now)
+      if (coverage?.pruned) warnPruned(coverage.firstTimestamp)
+    }
+    const dir = flag(flags, "--dir")
+    const rows = parseShellRows(text, { sinceMs, dir, now })
+    const result = command === "repeats" ? repeats(rows, limit) : retries(rows, limit)
+    if (json) {
+      console.log(JSON.stringify(toGroupsJson(result, window, dir ?? null)))
+    } else {
+      console.log(command === "repeats" ? formatRepeats(result, window, logPath) : formatRetries(result, window, logPath))
+    }
     return 0
   }
 

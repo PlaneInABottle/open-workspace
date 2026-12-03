@@ -564,6 +564,9 @@ export type SessionMeta = {
   title: string | null
   directory: string | null
   cost: number | null
+  /** False when the store recorded cost 0 while real tokens were spent (the
+   * provider reports no price): `cost` is not a trustworthy $0. */
+  costReported: boolean
   tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | null
   additions: number | null
   deletions: number | null
@@ -577,7 +580,7 @@ export type SessionMeta = {
 
 export const sessionMeta = async (options: { dbPath?: string; sessionID: string }): Promise<{ meta: SessionMeta | null; warning: string | null }> => {
   const empty: SessionMeta = {
-    sessionID: options.sessionID, title: null, directory: null, cost: null,
+    sessionID: options.sessionID, title: null, directory: null, cost: null, costReported: true,
     tokens: null, additions: null, deletions: null, files: null, userTurns: 0, assistantTurns: 0, compactions: 0, lastWord: null, models: [],
   }
   try {
@@ -599,6 +602,7 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
         },
         additions: num(row.summary_additions), deletions: num(row.summary_deletions), files: num(row.summary_files),
       }
+      meta.costReported = costReported(meta)
       try {
         const counts = db.query("SELECT type, COUNT(*) AS n FROM session_message WHERE session_id = ? GROUP BY type").all(options.sessionID) as { type: unknown; n: unknown }[]
         for (const c of counts) {
@@ -651,11 +655,30 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
   }
 }
 
+/** A recorded cost of exactly 0 beside real token usage means the provider
+ * reported no price, not a free run. Single source for the human line and the
+ * `costReported` JSON field. */
+export const costReported = (meta: { cost: number | null; tokens: SessionMeta["tokens"] }): boolean => {
+  if (meta.cost !== 0) return true
+  if (meta.tokens === null) return true
+  return meta.tokens.input + meta.tokens.output + meta.tokens.reasoning === 0
+}
+
+/** Token counts in thousands for the cost line: 12500 -> `12.5k`, 900 -> `900`. */
+const tokensK = (value: number): string => (value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k` : String(value))
+
 export const formatMeta = (meta: SessionMeta): string => {
   const out = [`session: ${meta.sessionID}`]
   if (meta.title) out.push(`title: ${meta.title}`)
   if (meta.directory) out.push(`dir: ${meta.directory}`)
-  if (meta.cost !== null) out.push(`cost: $${meta.cost.toFixed(4)}`)
+  if (meta.cost !== null) {
+    const tokens = meta.tokens
+    out.push(
+      costReported(meta)
+        ? `cost: $${meta.cost.toFixed(4)}`
+        : `cost: not reported (0 recorded; ${tokensK(tokens?.input ?? 0)} in, ${tokensK(tokens?.output ?? 0)} out)`,
+    )
+  }
   if (meta.tokens) out.push(`token: in=${meta.tokens.input} out=${meta.tokens.output} reason=${meta.tokens.reasoning} cache=${meta.tokens.cacheRead}/${meta.tokens.cacheWrite}`)
   if (meta.additions !== null || meta.deletions !== null) out.push(`changes: +${meta.additions ?? "?"} -${meta.deletions ?? "?"} (${meta.files ?? "?"} files)`)
   out.push(`turns: ${meta.userTurns} user / ${meta.assistantTurns} assistant${meta.compactions > 0 ? ` / ${meta.compactions} compaction` : ""}`)

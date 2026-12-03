@@ -1,7 +1,8 @@
 # `ow` CLI (product-owned, bun-only)
 
 `ow` is the shell-observer command line: session analysis
-(`sessions/show/meta/reads/last/doctor`) plus build identity (`version`).
+(`sessions/show/meta/reads/last/doctor`), shell-log aggregates
+(`repeats/retries`) plus build identity (`version`).
 Read-only, non-interactive; it supervises nothing — compose owns
 runtime now. The observer hooks that feed it live in the opencode plugin directory
 (`~/.config/opencode/opencode-plugins/shell-observer/` — `index.ts` +
@@ -84,6 +85,12 @@ The sidecar record carries `messageID` (null for old rows), which keys into Open
 ./ow show <sessionID> --kind tool-call --tool mcp
 # newest successful command matching a pattern (cwd + re-runnable text; secrets masked)
 ./ow last <pattern> [-n K] [--failed] [--since 1d] [--dir /path]
+# what repeats: one group per exact command text (across worktrees), by recorded time
+./ow repeats [--since 5d] [--dir /path] [-n 10]
+# what failed and later succeeded: fail→success transitions per command text
+./ow retries [--since 5d] [-n 3]
+# machine output for either verb (window, dir, totals, groups)
+./ow repeats --json --since 1d
 # session account / reads
 ./ow meta <sessionID>
 ./ow reads <sessionID> [--since 1d]
@@ -127,6 +134,71 @@ as a stderr line `log starts at <ISO>; older records were pruned by the ring cap
 `warnings: []` array. A non-empty array accompanies exit 1 when the shell log
 cannot be read (an unreadable intent DB remains a warning only: shell records
 still render with `intent: null`).
+
+## Repeats and retries (shell log only)
+
+Both verbs read the shell log (`--log`, default
+`~/.local/share/opencode-shell-log/shell-events.jsonl`) and nothing else:
+no intent DB, no session store, so they work while `opencode.db` is locked
+or missing. Records without a string `command` or `workdir` are skipped (the
+truncation marker, file-edit and tool-call rows), and `ow` self-invocations are
+skipped by the same command-position rule `last` uses.
+
+**Grouping key: the exact raw command text, never the directory.** The same
+command run from `/repo` and from `/repo-worktrees/<task>/web` is one group;
+a per-directory key would split the repeat into one-off groups and hide it.
+The directory facts are aggregated per group instead, and `--dir` is only a
+filter (records whose workdir is under that path).
+
+Per group, `repeats` reports `count`, `failures` (numeric exit code ≠ 0),
+`errors` (`outcome: "error"`), `durationMs` (sum of recorded durations),
+`untimed` (records without a `durationMs`), `workdirs` (distinct count),
+`primaryWorkdir` (most frequent; a tie goes to the lexicographically smallest),
+`firstSeen`/`lastSeen` (ISO, from record timestamps) and `sessionCount`.
+Ordering is total recorded time (desc), then count (desc), then command (asc).
+
+`retries` keeps only groups with at least one failure followed by a later
+success, ordered by `transitions` (desc), then `failures` (desc), then command
+(asc). Transitions are computed within the command group regardless of
+directory: timestamps order the rows, equal timestamps keep log order, and a
+row without a numeric exit code is unclassifiable — it never breaks a run.
+Each group adds `failures`, `successes`, `transitions` (each maximal failure
+run closed by a success), `firstFailureAt` and `firstSuccessAfterAt`.
+
+A `--since` window that reaches past the records the ring cap still retains
+prints `log starts at <ISO>; older records were pruned by the ring cap` on
+stderr, so a partial aggregate is never read as full shell history.
+
+`-n` is the rendered group count (default 10, max 100; a larger request is
+clamped and reported on stderr). Human output is one header line
+(`repeats: <records> records, <groups> groups · window: <--since … | all>`)
+then one block per group:
+
+```
+3x  600ms  fail 1  /repo/main +1 dirs
+git status --short
+```
+
+`<dur>` is the summed recorded duration; a group whose records carry no
+`durationMs` reads `untimed` (never a fabricated `0ms`). The second line is
+the command through `maskCommand` (credential assignments
+keep their name and drop a literal value, `GH_TOKEN=***`; references like
+`"$(gh auth token)"` stay re-runnable). Masking is display-only: grouping and
+ordering use the raw text, so masking never merges or splits a group and never
+prints an unmasked credential.
+
+`--json` emits `{ window, dir, totals: { records, groups }, groups: [...] }`
+on stdout only (the `window:` notice stays on stderr); `totals` covers the
+whole scope while `groups` is the limited list. A group in `--json` carries
+the masked `command` beside the same fields in the key order above. Exits:
+0 ok, 1 unreadable log, 2 usage (bad `-n`, unknown flag, a session positional,
+`--db`). An empty result states the store and the window.
+
+`ow meta` reports cost honestly: a recorded cost of exactly 0 beside real
+token usage prints `cost: not reported (0 recorded; <in>k in, <out> out)`
+instead of `$0.0000`, and its `--json` meta object carries
+`costReported: false` (`true` otherwise). The `{meta, warning}` envelope is
+unchanged.
 
 ## Observer health (`doctor`) and build identity
 
