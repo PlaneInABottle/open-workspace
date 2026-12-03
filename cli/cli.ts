@@ -40,17 +40,26 @@ import {
   retries,
   toGroupsJson,
 } from "./repeats"
+import {
+  baselineLabel,
+  digestDelta,
+  digestOf,
+  formatDigest,
+  parseDigestBaseline,
+  readDigestBaselineFile,
+  toDigestJson,
+} from "./digest"
 import { buildTree, formatTree, loadTreeRecords, treeIds } from "./tree"
 
-export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "version"] as const
+export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "digest", "version"] as const
 export type Command = (typeof COMMANDS)[number]
 
 /** The `--since` readers (single source for help + the fail-loud cross-verb
  * guard below; the help-coverage test derives from this). */
-export const SINCE_READERS = ["sessions", "show", "reads", "last", "repeats", "retries"] as const
+export const SINCE_READERS = ["sessions", "show", "reads", "last", "repeats", "retries", "digest"] as const
 const ALIASES: Record<string, Command> = { list: "sessions" }
 
-const VALUE_FLAGS = new Set(["--db", "--log", "--since", "--dir", "--kind", "--tool", "--show", "--bytes", "-n"])
+const VALUE_FLAGS = new Set(["--db", "--log", "--since", "--dir", "--kind", "--tool", "--show", "--bytes", "--baseline", "-n"])
 const BOOL_FLAGS = new Set(["--failed", "--json", "--full", "--tree", "--flat", "--show-fails", "--help", "-h", "--version"])
 
 export type ParsedArgs = {
@@ -80,11 +89,12 @@ export const helpText = (): string =>
     "                                latest successful command matching <pattern> (re-runnable)",
     "  repeats [--since] [--dir] [-n K]   repeated commands: groups by exact command text, ordered by recorded time",
     "  retries [--since] [--dir] [-n K]   command groups that failed and later succeeded (fail→success)",
+    "  digest [--since] [--dir] [--baseline <file>]   measured window totals: time, failures, retries, sleep share, top sinks",
     "  version [--json]  installed build identity: version + sidecar sha/time (read-only)",
     "",
     "general: --db <path> --log <path> --json --help --version",
     `  --since  window: ${SINCE_TOKENS} (${SINCE_READERS.join("/")})`,
-    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/repeats/retries/version",
+    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/repeats/retries/digest/version",
     "exit: 0 ok, 1 structural error, 2 usage error",
     "",
     "example: ow show <session> --tree --since 1d",
@@ -139,6 +149,14 @@ export const VERB_HELP: Record<string, string[]> = {
     "flags: -n <K> groups (default 10, max 100), --since 30m|3h|1d|1w, --dir <path> (workdir filter), --log <path>, --json",
     "exits: 0 ok, 1 unreadable log, 2 usage",
     "example: ow retries --since 5d -n 3",
+  ],
+  digest: [
+    "the log only (no DB): one measured block - records/groups, recorded time, failures/errors, retries, sleep share, top time sinks",
+    "top lists up to 10 command groups by recorded time (same order as repeats); commands are masked, never estimated",
+    "flags: --since 30m|3h|1d|1w, --dir <path> (workdir filter), --baseline <file> (previous digest JSON; prints deltas), --log <path>, --json",
+    "--baseline compares the same schema; a field it lacks reads 'baseline field absent', never 0",
+    "exits: 0 ok, 1 unreadable log or baseline file, 2 usage (bad --since, invalid baseline JSON)",
+    "example: ow digest --since 7d --baseline <state>/digest/previous.json",
   ],
   version: [
     "flags: --json",
@@ -480,6 +498,67 @@ export const run = async (argv: string[]): Promise<number> => {
       console.log(JSON.stringify(toGroupsJson(result, window, dir ?? null)))
     } else {
       console.log(command === "repeats" ? formatRepeats(result, window, logPath) : formatRetries(result, window, logPath))
+    }
+    return 0
+  }
+
+  // digest: the log only (no DB), like repeats/retries, plus an optional
+  // baseline file for the delta block.
+  if (command === "digest") {
+    for (const key of Object.keys(flags)) {
+      if (!["--since", "--dir", "--baseline", "--json", "--log"].includes(key)) {
+        console.error(`ow: ${key} cannot be used with digest`)
+        return 2
+      }
+    }
+    if (positional !== undefined) {
+      console.error("ow: digest takes no <session> argument (usage: ow digest [--since] [--dir] [--baseline <file>])")
+      return 2
+    }
+    const baselinePath = flag(flags, "--baseline")
+    let baselineRecord: Record<string, unknown> | null = null
+    if (baselinePath !== undefined) {
+      const baselineText = await readDigestBaselineFile(baselinePath)
+      // Unreadable file = environment problem (1); a readable file that is not
+      // a digest object = bad flag value (2).
+      if (baselineText === null) {
+        console.error(`ow: baseline unreadable (store: ${baselinePath})`)
+        return 1
+      }
+      baselineRecord = parseDigestBaseline(baselineText)
+      if (baselineRecord === null) {
+        console.error(`ow: invalid baseline JSON: ${baselinePath} (a digest --json object expected)`)
+        return 2
+      }
+    }
+    const text = await readLog(logPath)
+    if (text === null) {
+      console.error(`ow: shell log unreadable (store: ${logPath})`)
+      return 1
+    }
+    const sinceRaw = flag(flags, "--since")
+    const sinceMs = parseSince(sinceRaw)
+    const now = Date.now()
+    const window = sinceWindow(sinceRaw, sinceMs, now)
+    if (window !== null) {
+      warn(windowNotice(window))
+      const coverage = logCoverage(await readLogBounds(logPath), sinceMs, now)
+      if (coverage?.pruned) warnPruned(coverage.firstTimestamp)
+    }
+    const dir = flag(flags, "--dir")
+    const parsed = parseShellLog(text, { sinceMs, dir, now })
+    if (parsed.rows.length === 0 && parsed.invalid > 0) {
+      console.error(`ow: ${unrenderableWarning(parsed.invalid)}`)
+      return 1
+    }
+    const digest = digestOf(parsed.rows)
+    const baseline = baselineRecord === null || baselinePath === undefined
+      ? null
+      : { path: baselineLabel(baselinePath), delta: digestDelta(digest, baselineRecord) }
+    if (json) {
+      console.log(JSON.stringify(toDigestJson(digest, { window, dir: dir ?? null, generatedAt: new Date(now).toISOString(), baseline })))
+    } else {
+      console.log(formatDigest(digest, window, logPath, baseline))
     }
     return 0
   }

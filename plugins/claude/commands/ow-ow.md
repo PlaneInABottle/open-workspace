@@ -1,6 +1,6 @@
 ---
 name: ow-ow
-description: "Observe past shell-command history with the ow CLI (sessions/show/meta/reads/last/doctor): what ran, what failed, what it cost; reuse a past command. Read-only."
+description: "Observe past shell-command history with the ow CLI (sessions/show/meta/reads/last/repeats/retries/digest/doctor): what ran, what failed, what repeats, what it cost; reuse a past command. Read-only."
 ---
 
 # ow — shell-history observer
@@ -17,6 +17,9 @@ ow doctor                  # health first, and whenever results look wrong
 ow sessions --since 1d     # find a session
 ow show <session>          # what ran; add --show-fails for failures
 ow last <pattern>          # newest successful command matching <pattern>
+ow repeats --since 5d      # what repeats most (exact command text, any worktree)
+ow retries --since 1d      # what failed then later succeeded
+ow digest --since 7d       # measured window summary + top time sinks
 ```
 
 No ID known: last sidecar line, or bare for latest. Exits: 0 ok, 1 failure, 2 usage
@@ -70,18 +73,43 @@ English human lines; stable English `--json` keys (old keys never change, new ke
 | `meta --json` | `{meta, warning}` |
 | `reads --json` | `{session, reads, window}` |
 | `doctor --json` | `{checks[] ({name, ok, detail}), identity: {installed {sha8, dirty, time, binary8}\|null}}` |
+| `repeats --json` | `{window, dir, totals{records,groups}, groups[]}` (`command` masked, `workdirs`, `primaryWorkdir`, `count`, `durationMs`, `untimed`, `failures`, `errors`, `firstSeen`, `lastSeen`, `sessionCount`) |
+| `retries --json` | `{window, dir, totals{records,groups}, groups[]}` (same block + `successes`, `transitions`, `firstFailureAt`, `firstSuccessAfterAt`) |
+| `digest --json` | `{schema: 1, generatedAt, window, dir, metrics{records,distinctCommands,groups,totalDurationMs,untimed,failures,errors,retries,retryTransitions,sleepMs,sleepRecords,sleepShare}, top[]}` + `baseline{path,delta}` with `--baseline` |
 | `version --json` | `{version, sha, time, dirty, sidecar}` |
 
 Full behavior: `ow --help` and `ow <command> --help` (verified against
 the installed build; past writeups may describe removed commands).
 
+## Weekly loop (make the number move)
+
+The ring keeps 50k lines / 100MB — about two weeks at a typical rate and fewer
+when the log churns (the live store currently spans ~8 days) — so a weekly
+snapshot is the only durable baseline: an older comparison window silently
+starts at the oldest retained row. Keep the snapshots in one state directory,
+one file per week, using the same base directory for every command below.
+
+```sh
+ow digest --json --since 7d > <state>/digest/$(date -u +%F).json   # snapshot
+ow digest --since 7d --baseline <state>/digest/<last-week>.json     # compare
+```
+
+Pick ONE item from the digest — the top time sink, the top retry group, or the
+sleep share — and turn it into a durable rule or script (a wrapper replacing a
+poll loop, a narrower check, a documented wait bound). Next week's digest must
+show that number moved; if it did not, drop the rule instead of keeping a
+ritual. A field the baseline marks `absent` is not a zero and never becomes a
+claim.
+
 ## Reading friction out of a session
 
 To judge how much avoidable work a session cost, read its counts rather than its
 narrative: `ow sessions --since 1d` gives commands, files and failures per
-session, and `ow show <session> --show-fails` opens the failures, repeats first.
-A command retried several times with small edits is a detour even when it
-finally succeeded.
+session, `ow retries --since 1d` lists the command groups that failed and later
+succeeded (the post-task check), and `ow show <session> --show-fails` opens the
+failures, reasons first. A command retried several times with small edits is a
+detour even when it finally succeeded; a repeat is not proven waste without
+matching inputs, revision and target.
 
 Your own session is still open while you work, so its rows are incomplete and
 the newest land about 5s after it ends. Treat a reading of the active session as

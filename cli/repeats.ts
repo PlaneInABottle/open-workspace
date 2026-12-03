@@ -158,6 +158,78 @@ const compareText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 
 const byCommandText = (a: { command: string; primaryWorkdir: string }, b: { command: string; primaryWorkdir: string }): number =>
   compareText(a.command, b.command) || compareText(a.primaryWorkdir, b.primaryWorkdir)
 
+export type CommandAggregate = Base & {
+  failures: number
+  errors: number
+  successes: number
+  /** Fail→success recoveries: each maximal failure run closed by a success. */
+  transitions: number
+  firstFailureAt: string | null
+  firstSuccessAfterAt: string | null
+  firstSeen: string | null
+  lastSeen: string | null
+  sessionCount: number
+}
+
+/** One pass over the grouped rows: every per-command fact `repeats`, `retries`
+ * and `digest` report (single source, so the verbs can never disagree).
+ * Chronology for the transition walk uses timestamps, then log order. */
+export const aggregateCommands = (rows: ShellRow[]): CommandAggregate[] =>
+  byCommand(rows).map(([raw, list]): CommandAggregate => {
+    let failures = 0
+    let errors = 0
+    let successes = 0
+    let firstMs = Number.POSITIVE_INFINITY
+    let lastMs = Number.NEGATIVE_INFINITY
+    const sessions = new Set<string>()
+    for (const row of list) {
+      if (row.exitCode !== null) {
+        if (row.exitCode === 0) successes += 1
+        else failures += 1
+      }
+      if (row.outcome === "error") errors += 1
+      if (row.sessionID !== null) sessions.add(row.sessionID)
+      if (Number.isFinite(row.at)) {
+        firstMs = Math.min(firstMs, row.at)
+        lastMs = Math.max(lastMs, row.at)
+      }
+    }
+    let transitions = 0
+    let run = 0
+    let firstFailureAt: string | null = null
+    let firstSuccessAfterAt: string | null = null
+    for (const row of [...list].sort(byTime)) {
+      if (row.exitCode === null) continue
+      if (row.exitCode !== 0) {
+        run += 1
+        if (firstFailureAt === null) firstFailureAt = isoOf(row)
+        continue
+      }
+      if (run > 0) {
+        transitions += 1
+        if (firstSuccessAfterAt === null) firstSuccessAfterAt = isoOf(row)
+        run = 0
+      }
+    }
+    return {
+      ...baseOf(raw, list),
+      failures,
+      errors,
+      successes,
+      transitions,
+      firstFailureAt,
+      firstSuccessAfterAt,
+      firstSeen: firstMs === Number.POSITIVE_INFINITY ? null : new Date(firstMs).toISOString(),
+      lastSeen: lastMs === Number.NEGATIVE_INFINITY ? null : new Date(lastMs).toISOString(),
+      sessionCount: sessions.size,
+    }
+  })
+
+/** `repeats` order: recorded time desc, count desc, command asc (single
+ * source; digest reuses it so its top list stays consistent). */
+export const byRecordedTime = (a: Base, b: Base): number =>
+  b.durationMs - a.durationMs || b.count - a.count || byCommandText(a, b)
+
 export type RepeatsGroup = Base & {
   failures: number
   errors: number
@@ -175,38 +247,26 @@ export type RepeatsResult = {
  * command asc; `limit` slices the rendered list while `totals` keep the full
  * group count. */
 export const repeats = (rows: ShellRow[], limit = DEFAULT_GROUP_LIMIT): RepeatsResult => {
-  const groups = byCommand(rows).map(([raw, list]): RepeatsGroup => {
-    let failures = 0
-    let errors = 0
-    let firstMs = Number.POSITIVE_INFINITY
-    let lastMs = Number.NEGATIVE_INFINITY
-    const sessions = new Set<string>()
-    for (const row of list) {
-      if (row.exitCode !== null && row.exitCode !== 0) failures += 1
-      if (row.outcome === "error") errors += 1
-      if (row.sessionID !== null) sessions.add(row.sessionID)
-      if (Number.isFinite(row.at)) {
-        firstMs = Math.min(firstMs, row.at)
-        lastMs = Math.max(lastMs, row.at)
-      }
-    }
-    return {
-      ...baseOf(raw, list),
-      failures,
-      errors,
-      firstSeen: firstMs === Number.POSITIVE_INFINITY ? null : new Date(firstMs).toISOString(),
-      lastSeen: lastMs === Number.NEGATIVE_INFINITY ? null : new Date(lastMs).toISOString(),
-      sessionCount: sessions.size,
-    }
-  })
-  groups.sort((a, b) => b.durationMs - a.durationMs || b.count - a.count || byCommandText(a, b))
+  const groups = aggregateCommands(rows).map((group): RepeatsGroup => ({
+    command: group.command,
+    workdirs: group.workdirs,
+    primaryWorkdir: group.primaryWorkdir,
+    count: group.count,
+    durationMs: group.durationMs,
+    untimed: group.untimed,
+    failures: group.failures,
+    errors: group.errors,
+    firstSeen: group.firstSeen,
+    lastSeen: group.lastSeen,
+    sessionCount: group.sessionCount,
+  }))
+  groups.sort(byRecordedTime)
   return { totals: { records: rows.length, groups: groups.length }, groups: groups.slice(0, limit) }
 }
 
 export type RetriesGroup = Base & {
   failures: number
   successes: number
-  /** Fail→success recoveries: each maximal failure run closed by a success. */
   transitions: number
   firstFailureAt: string | null
   firstSuccessAfterAt: string | null
@@ -219,36 +279,24 @@ export type RetriesResult = {
 
 /** Command groups with at least one recovery: a failure (numeric non-zero exit)
  * followed by a later success in the same command group, regardless of the
- * directory. Timestamps order the rows; equal timestamps keep log order. Rows
- * without a numeric exit code are unclassifiable and never break a run. */
+ * directory. Rows without a numeric exit code are unclassifiable and never
+ * break a run. */
 export const retries = (rows: ShellRow[], limit = DEFAULT_GROUP_LIMIT): RetriesResult => {
-  const groups: RetriesGroup[] = []
-  for (const [raw, list] of byCommand(rows)) {
-    const ordered = [...list].sort(byTime)
-    let failures = 0
-    let successes = 0
-    let transitions = 0
-    let run = 0
-    let firstFailureAt: string | null = null
-    let firstSuccessAfterAt: string | null = null
-    for (const row of ordered) {
-      if (row.exitCode === null) continue
-      if (row.exitCode !== 0) {
-        failures += 1
-        run += 1
-        if (firstFailureAt === null) firstFailureAt = isoOf(row)
-        continue
-      }
-      successes += 1
-      if (run > 0) {
-        transitions += 1
-        if (firstSuccessAfterAt === null) firstSuccessAfterAt = isoOf(row)
-        run = 0
-      }
-    }
-    if (transitions === 0) continue
-    groups.push({ ...baseOf(raw, list), failures, successes, transitions, firstFailureAt, firstSuccessAfterAt })
-  }
+  const groups = aggregateCommands(rows)
+    .filter((group) => group.transitions > 0)
+    .map((group): RetriesGroup => ({
+      command: group.command,
+      workdirs: group.workdirs,
+      primaryWorkdir: group.primaryWorkdir,
+      count: group.count,
+      durationMs: group.durationMs,
+      untimed: group.untimed,
+      failures: group.failures,
+      successes: group.successes,
+      transitions: group.transitions,
+      firstFailureAt: group.firstFailureAt,
+      firstSuccessAfterAt: group.firstSuccessAfterAt,
+    }))
   groups.sort((a, b) => b.transitions - a.transitions || b.failures - a.failures || byCommandText(a, b))
   return { totals: { records: rows.length, groups: groups.length }, groups: groups.slice(0, limit) }
 }
@@ -258,14 +306,12 @@ const windowLabel = (window: SinceWindow | null): string => (window === null ? "
 const headerOf = (verb: string, totals: { records: number; groups: number }, window: SinceWindow | null): string =>
   `${verb}: ${totals.records} records, ${totals.groups} groups · ${windowLabel(window)}`
 
-/** One block per group: the counts line, then the masked command. A group
- * with no recorded duration says `untimed`, never a fabricated `0ms`. */
-const blockOf = (group: Base & { failures: number }): string[] => {
+/** One group line (shared with digest): counts, duration, failures, dir. A
+ * group with no recorded duration says `untimed`, never a fabricated `0ms`. */
+export const formatGroupBlock = (group: Base & { failures: number }): string[] => {
   const duration = group.untimed === group.count ? "untimed" : formatDuration(group.durationMs)
-  return [
-    `${group.count}x  ${duration}  fail ${group.failures}  ${group.primaryWorkdir}${group.workdirs > 1 ? ` +${group.workdirs - 1} dirs` : ""}`,
-    group.command,
-  ]
+  const head = `${group.count}x  ${duration}  fail ${group.failures}  ${group.primaryWorkdir}${group.workdirs > 1 ? ` +${group.workdirs - 1} dirs` : ""}`
+  return [head, group.command]
 }
 
 export const formatRepeats = (result: RepeatsResult, window: SinceWindow | null, store: string): string => {
@@ -274,7 +320,7 @@ export const formatRepeats = (result: RepeatsResult, window: SinceWindow | null,
     lines.push(`no command groups ${storeWindow(store, window)}`)
     return lines.join("\n")
   }
-  for (const group of result.groups) lines.push(...blockOf(group))
+  for (const group of result.groups) lines.push(...formatGroupBlock(group))
   return lines.join("\n")
 }
 
@@ -285,7 +331,7 @@ export const formatRetries = (result: RetriesResult, window: SinceWindow | null,
     return lines.join("\n")
   }
   for (const group of result.groups) {
-    lines.push(...blockOf(group))
+    lines.push(...formatGroupBlock(group))
     lines.push(
       `  recovered: ${group.transitions} transitions (fail→success), ${group.failures} failures, ${group.successes} successes` +
         `; first failure ${group.firstFailureAt ?? "?"}; first success after ${group.firstSuccessAfterAt ?? "?"}`,

@@ -2,7 +2,7 @@
 
 `ow` is the shell-observer command line: session analysis
 (`sessions/show/meta/reads/last/doctor`), shell-log aggregates
-(`repeats/retries`) plus build identity (`version`).
+(`repeats/retries/digest`) plus build identity (`version`).
 Read-only, non-interactive; it supervises nothing — compose owns
 runtime now. The observer hooks that feed it live in the opencode plugin directory
 (`~/.config/opencode/opencode-plugins/shell-observer/` — `index.ts` +
@@ -97,6 +97,12 @@ The sidecar record carries `messageID` (null for old rows), which keys into Open
 ./ow retries [--since 5d] [-n 3]
 # machine output for either verb (window, dir, totals, groups)
 ./ow repeats --json --since 1d
+# one measured window summary: time, failures, retries, sleep share, top sinks
+./ow digest [--since 7d] [--dir /path]
+# weekly loop: compare against last week's digest JSON (absent baseline field = absent)
+./ow digest --since 7d --baseline <state>/digest/2026-11-26.json
+# machine output (schema 1: metrics, top, optional baseline delta)
+./ow digest --json --since 7d
 # session account / reads
 ./ow meta <sessionID>
 ./ow reads <sessionID> [--since 1d]
@@ -219,6 +225,38 @@ masked and re-stringified, so keys and structure survive — never a regex over
 serialized JSON. `show --json`/`reads --json` inherit the masked values, and
 `show --flat` (a debug escape hatch) still walks each record through the same
 mask, so secrets never reach stdout on any verb.
+
+## Digest (measured window + baseline delta)
+
+`ow digest` reads the same log and groups it the same way as `repeats`
+(exact command text, never the directory), so its numbers always reconcile
+with `ow repeats` for the same window. It reports only measured facts:
+`records`, `distinctCommands`/`groups` (the same count by construction),
+`totalDurationMs` and `untimed` (records with no numeric `durationMs`),
+`failures` (numeric exit ≠ 0) and `errors` (`outcome: "error"`), `retries`
+(command groups with a fail→success transition) and `retryTransitions`,
+`sleepMs`/`sleepRecords` (the command's **first word** is `sleep`, e.g.
+`sleep 30` or `sleep 0.5`; `timeout 5 sleep 30` is not counted) with
+`sleepShare` of the recorded time (`null` when nothing was timed), and
+`top` — up to 10 groups by recorded time with `command` (masked), `count`,
+`durationMs`, `untimed`, `failures`, `transitions`, `workdirs`,
+`primaryWorkdir`.
+
+Human output: one block with the window, record/group totals, recorded time,
+failures/errors, retries, the sleep line, and the top list in the `repeats`
+line format. `--baseline <file>` reads a previous `digest --json` object and
+prints a delta block (records, groups, total time, failures, retries,
+transitions, sleep, and per-top-command count/duration matched by masked
+command text). A field the baseline does not carry prints
+`baseline field absent` — never a fabricated 0.
+
+`--json` emits `{ schema: 1, generatedAt, window, dir, metrics, top,
+baseline?: { path, delta } }` on stdout only (the `window:` notice stays on
+stderr). Exits: 0 ok, 1 unreadable log or baseline file, 2 usage (bad
+`--since`, a session positional, `--db`, invalid baseline JSON). A `--since`
+window older than the retained store prints the ring-cap notice, and a log
+where every session row is an unknown shape fails loudly instead of reporting
+zeros.
 
 ## Observer health (`doctor`) and build identity
 
