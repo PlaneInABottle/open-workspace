@@ -12,6 +12,7 @@ import {
   latestSession,
   listSessions,
   logCoverage,
+  maskDeep,
   parseBytes,
   parseSince,
   readDigest,
@@ -22,6 +23,7 @@ import {
   SINCE_TOKENS,
   sinceWindow,
   storeWindow,
+  unrenderableWarning,
   windowNotice,
   type EnrichedRecord,
   type SinceWindow,
@@ -33,7 +35,7 @@ import {
   formatRepeats,
   formatRetries,
   MAX_GROUP_LIMIT,
-  parseShellRows,
+  parseShellLog,
   repeats,
   retries,
   toGroupsJson,
@@ -468,8 +470,12 @@ export const run = async (argv: string[]): Promise<number> => {
       if (coverage?.pruned) warnPruned(coverage.firstTimestamp)
     }
     const dir = flag(flags, "--dir")
-    const rows = parseShellRows(text, { sinceMs, dir, now })
-    const result = command === "repeats" ? repeats(rows, limit) : retries(rows, limit)
+    const parsed = parseShellLog(text, { sinceMs, dir, now })
+    if (parsed.rows.length === 0 && parsed.invalid > 0) {
+      console.error(`ow: ${unrenderableWarning(parsed.invalid)}`)
+      return 1
+    }
+    const result = command === "repeats" ? repeats(parsed.rows, limit) : retries(parsed.rows, limit)
     if (json) {
       console.log(JSON.stringify(toGroupsJson(result, window, dir ?? null)))
     } else {
@@ -531,18 +537,24 @@ export const run = async (argv: string[]): Promise<number> => {
   let by: Map<string, EnrichedRecord[]>
   let warnings: string[]
   let logUnreadable = false
+  let invalid = 0
   if (treeMode) {
-    const { by: loaded, warnings: treeWarnings, childCount } = await loadTreeRecords({ dbPath: flag(flags, "--db"), logPath, sessionID: sid, sinceMs: windowMs })
+    const { by: loaded, warnings: treeWarnings, childCount, invalid: treeInvalid } = await loadTreeRecords({ dbPath: flag(flags, "--db"), logPath, sessionID: sid, sinceMs: windowMs })
     if (childCount > 0) warn(`tree: ${childCount + 1} sessions (${childCount} children)`)
     by = loaded
     warnings = treeWarnings
+    invalid = treeInvalid
   } else {
     const r = await joinSession({ sessionID: sid, dbPath: flag(flags, "--db"), logPath, sinceMs: windowMs })
     by = new Map([[sid, r.records]])
     warnings = r.warnings
     logUnreadable = r.logUnreadable
+    invalid = r.invalid
   }
   for (const w of warnings) warn(`warn: ${w}`)
+  // Every session row was an unknown shape: the producer contract broke. Fail
+  // loudly (warning above + exit 1) instead of printing a false "0 records".
+  if (invalid > 0 && [...by.values()].every((records) => records.length === 0)) return 1
   const kind = flag(flags, "--kind")
   const tool = flag(flags, "--tool")
   const filtered = new Map<string, EnrichedRecord[]>()
@@ -591,7 +603,9 @@ export const run = async (argv: string[]): Promise<number> => {
     return 0
   }
   if (flat) {
-    for (const record of merged) console.log(JSON.stringify(record))
+    // Debug escape hatch, still masked: values walk through the shared mask,
+    // keys and JSON shape stay intact (never a regex over serialized JSON).
+    for (const record of merged) console.log(JSON.stringify(maskDeep(record)))
     return 0
   }
   if (treeMode) {

@@ -1,30 +1,14 @@
 import { readFile } from "node:fs/promises"
 
 import { DEFAULT_LOG_PATH } from "./join"
-import { maskSecrets } from "./up-evidence"
+import { maskCommandText } from "./up-evidence"
 
 export type LastMatch = { command: string; workdir: string; timestamp: string; sessionID: string; exitCode: number }
 
-/** Credential-named assignment (`GH_TOKEN=…`, `export DB_PASSWORD=…`). */
-const SECRET_ASSIGNMENT = /\b[A-Za-z0-9_]*(?:TOKEN|PASSWORD|PASSWD|SECRET|KEY)[A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|\$\((?:[^()]|\([^()]*\))*\)|[^\s;&|]*)/gi
-/** A value that only references another variable or command output holds no literal secret. */
-const REFERENCE_VALUE = /^["']?\$(?:\{\w+\}|\w+|\(.*\))["']?$/s
-
-/** Re-runnable redaction: a credential assignment keeps its variable name and
- * drops a literal value (`NAME=***`); references (`"$(gh auth token)"`) stay
- * verbatim. Everything else goes through the shared `maskSecrets`. Stashed
- * assignments are restored after the shared mask so its token walk cannot
- * split a quoted `$(…)` value. */
-export const maskCommand = (command: string): string => {
-  const stash: string[] = []
-  const stashed = command.replace(SECRET_ASSIGNMENT, (assignment) => {
-    const eq = assignment.indexOf("=")
-    const value = assignment.slice(eq + 1)
-    stash.push(REFERENCE_VALUE.test(value) ? assignment : `${assignment.slice(0, eq)}=***`)
-    return `\u0000${stash.length - 1}\u0000`
-  })
-  return maskSecrets(stashed).replace(/\u0000(\d+)\u0000/g, (_, index) => stash[Number(index)])
-}
+/** Command redaction (implementation lives in up-evidence.ts, the single
+ * shared source every reader uses, so last and the joined views can never
+ * diverge). */
+export const maskCommand = (command: string): string => maskCommandText(command)
 
 const escapeRegex = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 

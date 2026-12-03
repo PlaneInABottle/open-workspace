@@ -1,4 +1,4 @@
-import { childSessions, formatGrouped, groupByTask, joinSession, type EnrichedRecord } from "./join"
+import { childSessions, formatGrouped, groupByTask, joinSession, maskText, type EnrichedRecord } from "./join"
 
 type Dict = Record<string, unknown>
 
@@ -130,15 +130,17 @@ export const loadTreeRecords = async (options: {
   maxSessions?: number
   sinceMs?: number | null
   now?: number
-}): Promise<{ by: Map<string, EnrichedRecord[]>; warnings: string[]; childCount: number }> => {
+}): Promise<{ by: Map<string, EnrichedRecord[]>; warnings: string[]; childCount: number; invalid: number }> => {
   const max = options.maxSessions ?? 40
   const by = new Map<string, EnrichedRecord[]>()
   const warnings: string[] = []
+  let invalid = 0
   const fetch = async (id: string): Promise<void> => {
     if (by.has(id)) return
     const r = await joinSession({ sessionID: id, dbPath: options.dbPath, logPath: options.logPath, sinceMs: options.sinceMs ?? null, now: options.now })
     by.set(id, r.records)
     warnings.push(...r.warnings)
+    invalid += r.invalid
   }
   await fetch(options.sessionID)
   const dbChildren = await childSessions({ dbPath: options.dbPath, sessionID: options.sessionID })
@@ -154,7 +156,7 @@ export const loadTreeRecords = async (options: {
     }
   }
   for (const id of extra.slice(0, Math.max(0, max - by.size))) await fetch(id)
-  return { by, warnings, childCount: by.size - 1 }
+  return { by, warnings, childCount: by.size - 1, invalid }
 }
 
 /**
@@ -174,8 +176,8 @@ export const formatTree = (
     if (depth === 0) {
       lines.push(`${pad}session ${short}`)
     } else {
-      const who = node.link?.agent ? ` [${node.link.agent}]` : ""
-      const what = node.link?.description ? ` ${node.link.description.slice(0, 80)}` : ""
+      const who = node.link?.agent ? ` [${maskText(node.link.agent)}]` : ""
+      const what = node.link?.description ? ` ${maskText(node.link.description.slice(0, 80))}` : ""
       const orphan = node.link ? "" : " (unlinked)"
       lines.push(`${pad}↳ child${who}${what} — ${short}${orphan}`)
     }

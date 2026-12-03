@@ -8,7 +8,7 @@
  * Masking (`maskCommand`) runs when a group is built for output (human and
  * --json alike), never on the grouping key. */
 
-import { formatDuration, storeWindow, windowNotice, type SinceWindow } from "./join"
+import { formatDuration, isRenderableRecord, storeWindow, windowNotice, type SinceWindow } from "./join"
 import { atCommandPosition, maskCommand } from "./last"
 
 export const DEFAULT_GROUP_LIMIT = 10
@@ -38,16 +38,21 @@ const durationOf = (value: unknown): number | null => {
   return ms !== null && ms >= 0 ? ms : null
 }
 
+/** One log parse: the repeatable shell rows plus the count of session-shaped
+ * rows this reader could not render (a producer-shape change). */
+export type ShellLogParse = { rows: ShellRow[]; invalid: number }
+
 /** Shell records from the log: string command + string workdir only, `ow`
  * self-invocations skipped (the same command-position check `last` uses), then
  * the optional `--dir` prefix filter and `--since` cutoff. A `--since` window
  * drops records without a parseable timestamp: the window cannot be proven. */
-export const parseShellRows = (
+export const parseShellLog = (
   logText: string,
   options: { sinceMs?: number | null; dir?: string; now?: number } = {},
-): ShellRow[] => {
+): ShellLogParse => {
   const cutoff = options.sinceMs ? (options.now ?? Date.now()) - options.sinceMs : null
   const rows: ShellRow[] = []
+  let invalid = 0
   let order = 0
   for (const line of logText.split("\n")) {
     if (!line.trim()) continue
@@ -57,6 +62,12 @@ export const parseShellRows = (
       if (typeof parsed !== "object" || parsed === null) continue
       record = parsed as Record<string, unknown>
     } catch {
+      continue
+    }
+    // A session row in no known shape is counted, not silently dropped: the
+    // CLI fails loudly when nothing renderable is left.
+    if (typeof record.sessionID === "string" && !isRenderableRecord(record)) {
+      invalid += 1
       continue
     }
     const { command, workdir } = record
@@ -78,8 +89,14 @@ export const parseShellRows = (
       durationMs: durationOf(record.durationMs),
     })
   }
-  return rows
+  return { rows, invalid }
 }
+
+/** Row-only view for callers that do not need the shape count (tests). */
+export const parseShellRows = (
+  logText: string,
+  options: { sinceMs?: number | null; dir?: string; now?: number } = {},
+): ShellRow[] => parseShellLog(logText, options).rows
 
 /** Chronological order: timestamps first, log order for equal or missing ones. */
 const byTime = (a: ShellRow, b: ShellRow): number => {

@@ -605,11 +605,14 @@ describe("byte budget", () => {
 
   test("showLine clips sections to budget with remainder note", async () => {
     const { groupByTask, showLine } = await import("./join")
+    // Non-hex filler on purpose: a 3000-char hex run is a masked secret shape
+    // (the excerpt surface is masked before it is clipped).
+    const filler = "q".repeat(3000)
     const groups = groupByTask([
-      { command: "uv run pytest a", outcome: "failure", intent: null, messageID: "m1", taskRef: "t", excerpt: "E".repeat(3000) },
+      { command: "uv run pytest a", outcome: "failure", intent: null, messageID: "m1", taskRef: "t", excerpt: filler },
     ])
     const full = showLine(groups, 1)
-    expect(full).toContain("E".repeat(100))
+    expect(full).toContain("q".repeat(100))
     const clipped = showLine(groups, 1, 100)
     expect(clipped).toContain("more chars")
     expect(clipped.length).toBeLessThan(full.length)

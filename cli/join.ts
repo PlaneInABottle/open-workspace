@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { Database } from "bun:sqlite"
 
 import { signature } from "./signature"
-import { maskSecrets } from "./up-evidence"
+import { maskCommandText, maskSecrets, SECRET_WORD_PATTERN } from "./up-evidence"
 
 export const DEFAULT_LOG_PATH = join(homedir(), ".local", "share", "opencode-shell-log", "shell-events.jsonl")
 export const DEFAULT_DB_PATH = join(homedir(), ".local", "share", "opencode", "opencode.db")
@@ -57,6 +57,61 @@ const precedingUserText = (rows: { type: string; data: Dict }[], index: number):
 }
 
 export type MessageRow = { id: string; type: string; data: Dict; seq: number }
+
+/** THE rendering mask point. Every user-controlled string a reader prints or
+ * serialises goes through this one function: credential assignments keep their
+ * variable name (`GH_TOKEN=***`), secret-shaped values drop, references stay
+ * re-runnable. `last`'s `maskCommand` is the same implementation. */
+export const maskText = (value: string): string => maskCommandText(value)
+
+/** Display mask for a string that may itself hold JSON (tool args, results):
+ * parse, mask the VALUES, re-stringify — never a regex over serialized JSON.
+ * Clipped JSON that no longer parses falls back to the text mask (over-masked
+ * display only; the wire format is never rewritten). */
+export const maskJsonText = (text: string): string => {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return maskText(text)
+  try {
+    return JSON.stringify(maskDeep(JSON.parse(text) as unknown))
+  } catch {
+    return maskText(text)
+  }
+}
+
+/** Deep value walk for `--json`/`--flat`: strings are masked, JSON shape and
+ * key names are preserved — never a regex over serialized JSON. */
+export const maskDeep = <T>(value: T): T => {
+  if (typeof value === "string") return maskJsonText(value) as unknown as T
+  if (Array.isArray(value)) return value.map((item) => maskDeep(item)) as unknown as T
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(value)) {
+      // A value under a secret-named key is a secret whatever its shape (the
+      // whitespace token walk alone can mistake a bare value ending in
+      // "password" for a flag and leave it verbatim).
+      out[key] = SECRET_WORD_PATTERN.test(key) && typeof item === "string" && item.length > 0 ? "***" : maskDeep(item)
+    }
+    return out as T
+  }
+  return value
+}
+
+/** A sidecar row a reader can render: a string command, or a structured kind
+ * with its payload. Metadata markers (`truncated`, `observer-start`) are not
+ * records; a session row matching neither is a producer-shape change the
+ * readers must report instead of rendering it as an empty/unknown record. */
+export const isRenderableRecord = (record: Dict): boolean => {
+  if (typeof record.command === "string") return true
+  const kind = record.kind
+  if (kind === "file-edit") return typeof record.path === "string"
+  if (kind === "tool-call") return typeof record.tool === "string"
+  if (kind === "permission") return typeof record.action === "string"
+  return false
+}
+
+/** Loud, shared shape warning (never a silent drop or a false "0 records"). */
+export const unrenderableWarning = (count: number): string =>
+  `unrecognized record shape: ${count} row(s) without a string command or known kind (producer contract changed?)`
 
 export const attachIntent = (
   sidecar: SidecarRecord,
@@ -173,11 +228,13 @@ export const joinSession = async (options: {
   sessionID: string
   sinceMs?: number | null
   now?: number
-}): Promise<{ records: EnrichedRecord[]; warnings: string[]; logUnreadable: boolean }> => {
+}): Promise<{ records: EnrichedRecord[]; warnings: string[]; logUnreadable: boolean; invalid: number }> => {
   const warnings: string[] = []
   const logPath = options.logPath ?? DEFAULT_LOG_PATH
   let logUnreadable = false
   let sidecar: SidecarRecord[] = []
+  // Session-shaped rows this reader could not render (a producer-shape change).
+  let invalid = 0
   try {
     const text = await readFile(logPath, "utf8")
     sidecar = text
@@ -197,21 +254,39 @@ export const joinSession = async (options: {
         try {
           const parsed = JSON.parse(line) as unknown
           const dict = asDict(parsed)
-          return dict && dict.sessionID === options.sessionID ? [dict] : []
+          if (!dict || dict.sessionID !== options.sessionID) return []
+          // Metadata rows (truncated/observer-start) and foreign shapes never
+          // produce a record; an unrenderable session row is counted so the
+          // caller can fail loudly instead of printing "0 records".
+          if (!isRenderableRecord(dict)) {
+            invalid += 1
+            return []
+          }
+          return [dict]
         } catch {
           return []
         }
       })
   } catch (error) {
     logUnreadable = true
-    warnings.push(`sidecar unreadable: ${String(error).slice(0, 160)}`)
+    warnings.push(`sidecar unreadable: ${maskText(String(error).slice(0, 160))}`)
   }
+  if (invalid > 0) warnings.push(unrenderableWarning(invalid))
   let rows: MessageRow[] | null = null
   try {
     const db = new Database(options.dbPath ?? DEFAULT_DB_PATH, { readonly: true })
     try {
       const sinceMs = options.sinceMs ?? null
       rows = loadSessionMessages(db, options.sessionID, sinceMs, options.now ?? Date.now())
+      // Sidecar records exist but the session is gone from the store (the DB
+      // was pruned or replaced): task labels cannot be joined. Say so instead
+      // of emitting untitled records as if the join had worked.
+      try {
+        const present = db.query("SELECT 1 AS present FROM session_v2 WHERE id = ?").get(options.sessionID)
+        if (present === null && sidecar.length > 0) warnings.push("session not in db (pruned); task labels unavailable")
+      } catch {
+        // no session_v2 table in this store: nothing to compare against
+      }
       // Narrow windows drop the messages a record's intent points at (intent
       // time vs execution time differ by hours on long sessions). Pin the
       // referenced rows plus recent user context so the join survives any
@@ -224,13 +299,13 @@ export const joinSession = async (options: {
       db.close()
     }
   } catch (error) {
-    warnings.push(`opencode.db unreadable: ${String(error).slice(0, 160)}`)
+    warnings.push(`opencode.db unreadable: ${maskText(String(error).slice(0, 160))}`)
   }
   if (!rows) {
     warnings.push("message table unavailable — records emitted without intent")
-    return { records: sidecar.map((record) => ({ ...record, intent: null, taskRef: null })), warnings, logUnreadable }
+    return { records: sidecar.map((record) => ({ ...record, intent: null, taskRef: null })), warnings, logUnreadable, invalid }
   }
-  return { records: sidecar.map((record) => attachIntent(record, rows)), warnings, logUnreadable }
+  return { records: sidecar.map((record) => attachIntent(record, rows)), warnings, logUnreadable, invalid }
 }
 
 export type GroupedLine = {
@@ -299,6 +374,19 @@ const rawCommandOf = (record: EnrichedRecord): string | null => {
   if (!name) return null
   const flags = Array.isArray(obj?.flags) ? (obj.flags as unknown[]).filter((f): f is string => typeof f === "string") : []
   return [name, ...flags].join(" ")
+}
+
+/** Display copy of one record: shell commands go through the text mask,
+ * tool args/results are parsed and value-masked (keys stay), and structured
+ * kinds rebuild their `tool argument` shape so the line stays readable. */
+const shownRecordText = (record: EnrichedRecord, full: string): string => {
+  if (record.kind === "tool-call" && typeof record.tool === "string") {
+    const args = typeof record.args === "string" && record.args.length > 0 ? ` ${maskJsonText(record.args)}` : ""
+    return `${maskText(record.tool)}${args}`
+  }
+  if (record.kind === "file-edit" && typeof record.path === "string") return `edit ${maskText(record.path)}`
+  if (record.kind === "permission" && typeof record.action === "string") return `permit ${maskText(record.action)}`
+  return maskText(full)
 }
 
 const stripEnvPrefix = (command: string): string =>
@@ -450,6 +538,7 @@ export const listSessions = async (options: {
     return []
   }
   const by = new Map<string, { commands: number; fileEdits: number; fails: number; first: string | null; last: string | null; workdir: string | null }>()
+  let invalid = 0
   for (const line of text.split("\n")) {
     const trimmed = line.trim()
     if (!trimmed) continue
@@ -463,6 +552,13 @@ export const listSessions = async (options: {
       continue
     }
     if (typeof record.sessionID !== "string") continue
+    // A session row in no known shape carries no facts: count it, never let it
+    // add an empty session entry (the contract test renames `command` to prove
+    // this fails loudly instead of listing an empty inventory).
+    if (!isRenderableRecord(record)) {
+      invalid += 1
+      continue
+    }
     const ts = typeof record.timestamp === "string" ? record.timestamp : null
     if (options.sinceMs && (!ts || Date.parse(ts) < now - options.sinceMs)) continue
     if (options.dir && typeof record.workdir === "string" && !record.workdir.startsWith(options.dir)) continue
@@ -476,6 +572,7 @@ export const listSessions = async (options: {
     if (!entry.workdir && typeof record.workdir === "string") entry.workdir = record.workdir
     by.set(record.sessionID, entry)
   }
+  if (invalid > 0) options.warnings?.push(unrenderableWarning(invalid))
   // Stored directories fill sidecar gaps (tool-call rows carry no workdir).
   const missing = [...by.entries()].filter(([, info]) => !info.workdir).map(([id]) => id)
   if (missing.length > 0) {
@@ -502,6 +599,7 @@ export const listSessions = async (options: {
   return [...by.entries()]
     .map(([sessionID, info]) => ({ sessionID, ...info }))
     .filter((entry) => !options.dir || (typeof entry.workdir === "string" && entry.workdir.startsWith(options.dir)))
+    .map((entry) => ({ ...entry, workdir: entry.workdir === null ? null : maskText(entry.workdir) }))
     .sort((a, b) => (b.last ?? "").localeCompare(a.last ?? ""))
 }
 
@@ -542,7 +640,7 @@ export const readDigest = (records: EnrichedRecord[]): ReadStat[] => {
     by.set(path, entry)
   }
   return [...by.entries()]
-    .map(([path, info]) => ({ path, reads: info.reads, agents: [...info.agents], ranges: [...info.ranges].slice(0, 5) }))
+    .map(([path, info]) => ({ path: maskText(path), reads: info.reads, agents: [...info.agents], ranges: [...info.ranges].slice(0, 5) }))
     .sort((a, b) => b.reads - a.reads)
 }
 
@@ -702,7 +800,7 @@ export const formatSessions = (sessions: SessionInfo[]): string => {
   }
   const out: string[] = []
   for (const [dir, list] of byDir) {
-    out.push(`## ${dir}`)
+    out.push(`## ${maskText(dir)}`)
     for (const s of list) {
       out.push(`${s.sessionID} — ${s.commands} commands${s.fileEdits > 0 ? ` + ${s.fileEdits} files` : ""}${s.fails > 0 ? `, ${s.fails} failed` : ""} | ${s.first ?? "?"} → ${s.last ?? "?"}`)
     }
@@ -758,8 +856,11 @@ export const groupByTask = (records: EnrichedRecord[]): TaskGroup[] => {
       const fileEditCmd =
         record.kind === "file-edit" && typeof record.path === "string" ? `edit ${record.path}` : null
       const raw = permCmd ?? toolCallCmd ?? fileEditCmd ?? (typeof record.command === "string" ? record.command : null)
+      // Raw text feeds the signature (heredoc stripping needs newlines) and the
+      // dedupe key; only the display copy is masked, so masking can never split
+      // or merge a group.
       const full = raw ? raw.replace(/\s+/g, " ").trim() : "unknown"
-      // signature needs raw newlines for heredoc stripping — never the collapsed form
+      const shown = shownRecordText(record, full)
       const sig = signature(raw ?? full)
       const outcome = outcomeOf(record)
       const dupKey = `${sig}\n${outcome}`
@@ -782,10 +883,13 @@ export const groupByTask = (records: EnrichedRecord[]): TaskGroup[] => {
         if (agent && !existing.agents.includes(agent) && existing.agents.length < 3) existing.agents.push(agent)
         if (sess && !existing.sessions.includes(sess) && existing.sessions.length < 5) existing.sessions.push(sess)
         if (model && !existing.models.includes(model) && existing.models.length < 3) existing.models.push(model)
-        if (!existing.variants.includes(full) && existing.variants.length < MAX_STORED_VARIANTS) existing.variants.push(full)
-        if (excerpt && !existing.excerpts.includes(excerpt) && existing.excerpts.length < 2) existing.excerpts.push(excerpt)
-        if (result && !existing.results.includes(result) && existing.results.length < 2) existing.results.push(result)
-        if (intent && !existing.intents.includes(intent) && existing.intents.length < 2) existing.intents.push(intent)
+        if (!existing.variants.includes(shown) && existing.variants.length < MAX_STORED_VARIANTS) existing.variants.push(shown)
+        const shownExcerpt = excerpt ? maskText(excerpt) : null
+        const shownResult = result ? maskJsonText(result) : null
+        const shownIntent = intent ? maskText(intent) : null
+        if (shownExcerpt !== null && !existing.excerpts.includes(shownExcerpt) && existing.excerpts.length < 2) existing.excerpts.push(shownExcerpt)
+        if (shownResult !== null && !existing.results.includes(shownResult) && existing.results.length < 2) existing.results.push(shownResult)
+        if (shownIntent !== null && !existing.intents.includes(shownIntent) && existing.intents.length < 2) existing.intents.push(shownIntent)
         if (messageID && !existing.messageIDs.includes(messageID) && existing.messageIDs.length < 5) existing.messageIDs.push(messageID)
         const mergeReason = recordFailReason(outcome, record)
         if (mergeReason !== null && !existing.failReasons.includes(mergeReason)) {
@@ -802,7 +906,7 @@ export const groupByTask = (records: EnrichedRecord[]): TaskGroup[] => {
       const duration = durationOf(record)
       const line: GroupedLine = {
         ref: 0,
-        signature: sig,
+        signature: maskText(sig),
         outcome,
         runs: 1,
         agents: agent ? [agent] : [],
@@ -812,10 +916,10 @@ export const groupByTask = (records: EnrichedRecord[]): TaskGroup[] => {
         failReasons: reason === null ? [] : [reason],
         failReasonCount: reason === null ? 0 : 1,
         failReasonSource: reason === null ? null : FAIL_REASON_SOURCE,
-        variants: [full],
-        excerpts: excerpt ? [excerpt] : [],
-        results: result ? [result] : [],
-        intents: intent ? [intent] : [],
+        variants: [shown],
+        excerpts: excerpt ? [maskText(excerpt)] : [],
+        results: result ? [maskJsonText(result)] : [],
+        intents: intent ? [maskText(intent)] : [],
         messageIDs: messageID ? [messageID] : [],
         durationTotalMs: duration ?? 0,
         durationMaxMs: duration ?? 0,
@@ -825,7 +929,7 @@ export const groupByTask = (records: EnrichedRecord[]): TaskGroup[] => {
       lines.push(line)
     }
     return {
-      taskRef,
+      taskRef: maskText(taskRef),
       runs: list.length,
       fails: list.filter((record) => outcomeOf(record) === "failure" || outcomeOf(record) === "error").length,
       lines: lines.reverse(),

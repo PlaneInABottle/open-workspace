@@ -85,6 +85,72 @@ describe("doctor observer lines", () => {
     }
   })
 
+  test("the running process's sidecar caps win and the source is named", async () => {
+    const root = await tempRoot()
+    try {
+      const log = join(root, "shell-events.jsonl")
+      const recent = new Date().toISOString()
+      await writeFile(log, JSON.stringify({ kind: "truncated", dropped: 5, cap: { lines: 10000, bytes: 52428800 } }) + "\n" + JSON.stringify({ kind: "shell", command: "echo", timestamp: recent }) + "\n", "utf8")
+      await writeFile(join(root, "observer-state.json"), JSON.stringify({ schema: 1, plugin: "shell-observer", pid: 4242, startedAt: "2026-12-03T11:04:04.603Z", maxBytes: 209715200, maxLines: 200000, excerpts: true, excerptExcludedProjects: 0 }), "utf8")
+      const ring = (await doctor({ logPath: log, dbPath: join(root, "none.db") })).find((l) => l.name === "ring")
+      expect(ring?.detail).toContain("cap 200MB/200k from sidecar observer-state.json")
+      expect(ring?.detail).toContain("observer pid 4242 started 2026-12-03T11:04:04.603Z")
+      // The head marker is still reported even when the sidecar wins the caps.
+      expect(ring?.detail).toContain("dropped 5 record(s)")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("the head marker supplies the caps when no sidecar exists, plus its dropped count", async () => {
+    const root = await tempRoot()
+    try {
+      const log = join(root, "shell-events.jsonl")
+      const recent = new Date().toISOString()
+      await writeFile(log, JSON.stringify({ kind: "truncated", dropped: 777, cap: { lines: 10000, bytes: 52428800 } }) + "\n" + JSON.stringify({ kind: "shell", command: "echo", timestamp: recent }) + "\n", "utf8")
+      const ring = (await doctor({ logPath: log, dbPath: join(root, "none.db") })).find((l) => l.name === "ring")
+      expect(ring?.detail).toContain("cap 50MB/10k from head truncated marker")
+      expect(ring?.detail).toContain("dropped 777 record(s)")
+      expect(ring?.detail).not.toContain("observer pid")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("built-in defaults are named when neither source exists", async () => {
+    const root = await tempRoot()
+    try {
+      const log = join(root, "shell-events.jsonl")
+      await writeFile(log, JSON.stringify({ kind: "shell", command: "echo", timestamp: new Date().toISOString() }) + "\n", "utf8")
+      const ring = (await doctor({ logPath: log, dbPath: join(root, "none.db") })).find((l) => l.name === "ring")
+      expect(ring?.detail).toContain("cap 100MB/50k from built-in defaults")
+      expect(ring?.detail).not.toContain("dropped")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test("a newest record older than 24h fails the hook line (and only an injected clock decides)", async () => {
+    const root = await tempRoot()
+    try {
+      const log = join(root, "shell-events.jsonl")
+      await writeFile(log, JSON.stringify({ kind: "shell", command: "echo", timestamp: "2026-11-01T10:00:00.000Z" }) + "\n", "utf8")
+      const db = join(root, "opencode.db")
+      fixtureDb(db)
+      const stale = await doctor({ logPath: log, dbPath: db, now: Date.parse("2026-11-03T00:00:00.000Z") })
+      const hook = stale.find((l) => l.name === "hook")
+      expect(hook?.ok).toBe(false)
+      expect(hook?.detail).toContain("stale: newest record 2026-11-01T10:00:00.000Z")
+      expect(hook?.detail).toContain("hook not flowing")
+      expect(stale.some((l) => l.name === "hook" && !l.ok)).toBe(true)
+      const fresh = await doctor({ logPath: log, dbPath: db, now: Date.parse("2026-11-01T12:00:00.000Z") })
+      expect(fresh.find((l) => l.name === "hook")?.ok).toBe(true)
+      expect(fresh.find((l) => l.name === "hook")?.detail).toContain("flowing kinds: shell")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("db with missing tables is a db failure, never silent", async () => {
     const root = await tempRoot()
     try {

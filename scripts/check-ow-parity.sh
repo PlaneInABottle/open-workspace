@@ -6,7 +6,8 @@
 # built offline from git history), new = cli/ow (run `pnpm ow:build` first).
 # (`doctor` is compared by envelope keys + exit code only — ages/sizes vary.)
 # Observer-only: supervision was retired (compose owns runtime), so the
-# gate replays `--help`, `sessions --json` and `doctor --json` only.
+# gate replays `--help` (structural: additions allowed, removals/rewrites fail),
+# `sessions --json` (byte-compared) and `doctor --json` (keys + exit only).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ $# -eq 0 ]; then
@@ -21,29 +22,6 @@ OUT="/tmp/ow-parity-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT"
 echo "parity outputs: $OUT"
 fail=0
-
-run_case() {
-  local name="$1"
-  shift
-  "$OLD" "$@" >"$OUT/$name.old.out" 2>"$OUT/$name.old.err"
-  local old_code=$?
-  "$NEW" "$@" >"$OUT/$name.new.out" 2>"$OUT/$name.new.err"
-  local new_code=$?
-  echo "$old_code" >"$OUT/$name.old.code"
-  echo "$new_code" >"$OUT/$name.new.code"
-  if ! diff -u "$OUT/$name.old.out" "$OUT/$name.new.out"; then
-    echo "PARITY FAIL(stdout): $name"
-    fail=1
-  fi
-  if ! diff -u "$OUT/$name.old.err" "$OUT/$name.new.err"; then
-    echo "PARITY FAIL(stderr): $name"
-    fail=1
-  fi
-  if [ "$old_code" != "$new_code" ]; then
-    echo "PARITY FAIL(exit $old_code vs $new_code): $name"
-    fail=1
-  fi
-}
 
 # Window normalization: additive `"window":null` is asserted on the new
 # binary, stripped on both sides so the diff still guards every byte. The
@@ -99,7 +77,52 @@ run_case_window_json() {
   fi
 }
 
-run_case help --help
+# Help: structural comparison, not byte-identical. Two derived enumerations
+# legitimately grow (the --since reader list and the --json verb list) and are
+# normalized away, exactly like doctor wall-clock fields; every other help byte
+# is compared, both binaries must exit 0, the fixed invariants must hold, and no
+# baseline command name or enumerated reader/verb may disappear.
+"$OLD" --help >"$OUT/help.old.out" 2>"$OUT/help.old.err"
+old_code=$?
+"$NEW" --help >"$OUT/help.new.out" 2>"$OUT/help.new.err"
+new_code=$?
+if [ "$old_code" != "$new_code" ] || [ "$new_code" != "0" ]; then
+  echo "PARITY FAIL(help exit $old_code vs $new_code, want 0/0)"
+  fail=1
+fi
+normalize_help() {
+  sed -e 's/^  --since  window: .*/  --since  window: <normalized>/' \
+      -e 's/^  --json  machine output (English keys): .*/  --json  machine output (English keys): <normalized>/' "$1"
+}
+# Additions are the expected shape of a newer help; a REMOVED or REWRITTEN
+# baseline line is the regression signal (a dropped verb, changed flag text).
+if ! diff -u <(normalize_help "$OUT/help.old.out") <(normalize_help "$OUT/help.new.out") >"$OUT/help.diff"; then
+  if grep -q '^-[^-]' "$OUT/help.diff"; then
+    echo "PARITY FAIL(help: baseline line removed or rewritten)"
+    grep '^-[^-]' "$OUT/help.diff" | sed 's/^/  /'
+    fail=1
+  fi
+fi
+for invariant in "usage: ow <command> [session] [options]" "general: --db <path> --log <path> --json --help --version" "exit: 0 ok, 1 structural error, 2 usage error"; do
+  if ! grep -qxF "$invariant" "$OUT/help.new.out"; then
+    echo "PARITY FAIL(help invariant missing): $invariant"
+    fail=1
+  fi
+done
+# Positive controls: no documented verb may disappear, and every reader/verb in
+# the baseline enumerations must still be listed.
+for verb in $(sed -n '/^commands:/,/^$/p' "$OUT/help.old.out" | sed -n 's/^  \([a-z][a-z-]*\).*/\1/p'); do
+  if ! grep -qE "^  $verb( |$)" "$OUT/help.new.out"; then
+    echo "PARITY FAIL(verb dropped from help): $verb"
+    fail=1
+  fi
+done
+for name in $(grep '^  --since  ' "$OUT/help.old.out" | sed 's/.*(\(.*\))$/\1/' | tr '/' ' ') $(grep '^  --json  machine output' "$OUT/help.old.out" | sed 's/.*: //' | tr '/' ' '); do
+  if ! grep -E '^(  --since  |  --json  machine output)' "$OUT/help.new.out" | grep -qw -- "$name"; then
+    echo "PARITY FAIL(help enumeration dropped): $name"
+    fail=1
+  fi
+done
 run_case_window_json sessions sessions --json --log "$FIX/shell-events.jsonl"
 
 # doctor: envelope keys + exit code only (wall-clock fields vary by construction)

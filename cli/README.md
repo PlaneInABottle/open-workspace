@@ -38,16 +38,22 @@ pnpm ow:parity           # scripts/check-ow-parity.sh [<old> <new>] (migration g
 - `pnpm ow:fresh` compares the sidecar `{sha,dirty}` against current `HEAD`
   + worktree: `fresh` (0), `stale (sources changed, rebuild)` (1),
   sidecar/binary missing (2).
-- Byte-identical migration gate: `scripts/check-ow-parity.sh` replays
-  `--help`, `sessions --json` on the committed fixture log
-  (byte-compared; the additive `window`/`coverage`/`warnings` keys are
-  asserted on the new side and stripped), and `doctor --json` by envelope keys + exit
-  code only (wall-clock fields vary by construction). `version --json` is
-  checked by exit code and envelope keys (build identity differs by
-  construction). The nine retired supervision verbs must exit 2 with the
-  usage text on stdout and an empty stderr. Fixtures:
-  `cli/parity-fixtures/`. Not covered: build identity values, the
-  `show`/`meta`/`reads`/`last`/`tree` surfaces, and real-store output.
+- Migration gate: `scripts/check-ow-parity.sh` replays `sessions --json`
+  on the committed fixture log (byte-compared; the additive
+  `window`/`coverage`/`warnings` keys are asserted on the new side and
+  stripped), `doctor --json` by envelope keys + exit code only (wall-clock
+  fields vary by construction), and `--help` structurally: both exit 0, the
+  usage/general/exit invariants must match, every baseline command name and
+  baseline `--since`/`--json` enumeration entry must still be listed, and
+  the two enumeration lines are normalized before a diff in which any
+  **removed or rewritten** baseline line fails (additions are expected).
+  `version --json` is checked by exit code and envelope keys (build identity
+  differs by construction). The nine retired supervision verbs must exit 2 with
+  the usage text on stdout and an empty stderr. Fixtures:
+  `cli/parity-fixtures/` (sanitized, all record kinds; the reader contract is
+  pinned by `cli/schema-contract.test.ts`). Not covered: build identity
+  values, the `show`/`meta`/`reads`/`last`/`tree` surfaces, and
+  real-store output.
   Default run (`pnpm ow:parity`) compares against a pinned pre-coverage
   commit built offline by `scripts/build-ow-baseline.sh`; pass `<old> <new>`
   to compare other binaries.
@@ -105,7 +111,7 @@ Direct `bun doctor.ts` / `bun join.ts <session>
 [--tree] ...` invocations remain as fallback and share the same
 tree loader (`tree.ts`); `ow` subcommands map 1:1 to those views.
 
-`join.ts` is fail-soft for the intent join: an unreadable DB or a missing message table yields records with `intent: null` plus a stderr warning, never a crash. An unreadable shell log is not a degrade: `sessions`/`reads` exit 1, print the warning to stderr, and carry it in the additive `warnings` array of their `--json` envelopes (stdout stays parse-clean). The DB schema is OpenCode-internal; if a future version moves the table, only intent attachment degrades — shell logging is unaffected.
+`join.ts` is fail-soft for the intent join: an unreadable DB or a missing message table yields records with `intent: null` plus a stderr warning, never a crash. Sidecar records for a session that is no longer in the store (pruned or replaced DB) are still rendered, with the explicit warning `session not in db (pruned); task labels unavailable`. An unreadable shell log is not a degrade: `sessions`/`reads` exit 1, print the warning to stderr, and carry it in the additive `warnings` array of their `--json` envelopes (stdout stays parse-clean). The DB schema is OpenCode-internal; if a future version moves the table, only intent attachment degrades — shell logging is unaffected.
 
 Grouped `show` counts records, not commands: the task header
 `(N records, M failed)` sums every joined row (shell commands, file
@@ -200,11 +206,33 @@ instead of `$0.0000`, and its `--json` meta object carries
 `costReported: false` (`true` otherwise). The `{meta, warning}` envelope is
 unchanged.
 
+## Masking (single point)
+
+Every user-controlled string a reader prints or serialises goes through one
+function in `join.ts` (`maskText`, implemented on `up-evidence.ts`'s
+`maskCommandText`): command text, variants, excerpts, results, intents, task
+labels, tree labels, read paths and session dirs. Credential assignments keep
+their variable name and drop a literal value (`GH_TOKEN=***`); references like
+`"$(gh auth token)"` stay re-runnable; ordinary text is byte-identical.
+JSON-bearing values (tool `args`/`result`) are parsed, their **values**
+masked and re-stringified, so keys and structure survive — never a regex over
+serialized JSON. `show --json`/`reads --json` inherit the masked values, and
+`show --flat` (a debug escape hatch) still walks each record through the same
+mask, so secrets never reach stdout on any verb.
+
 ## Observer health (`doctor`) and build identity
 
 `ow doctor` reports shell-log growth, hook firing, ring-buffer fill and
 intent-DB readability (`log/hook/ring/db`); exit 1 on any failing check,
-exit 0 when all pass. The `ring` line also states what the store can and
+exit 0 when all pass. The caps it reports come from the running process, in
+precedence order: `observer-state.json` beside the log (schema 1, written by
+the plugin at start), else the head `truncated` marker's `cap`, else the
+built-in defaults — the `ring` line names which source was used
+(`cap 100MB/50k from sidecar observer-state.json`) plus the observer pid/start
+time, and the marker's `dropped` count when present. A newest record older
+than 24 h fails the `hook` line (`stale: newest record … ; hook not flowing`)
+with exit 1: a silent hook is not a healthy one. Extra facts stay in `detail`
+strings, so the `doctor --json` `{checks, identity}` shape is unchanged. The `ring` line also states what the store can and
 cannot tell you: `binding line cap 50k` or `binding byte cap 100MB` (whichever
 fill is higher), the `oldest`/`newest` record timestamps actually present, and
 the count of `unparseable line(s)` (corrupt lines are skipped by every reader).

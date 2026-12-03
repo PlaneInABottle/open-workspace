@@ -100,3 +100,25 @@ export const maskSecrets = (text: string): string => {
 /** Cap + truncation mark (character count; the mask is applied FIRST). */
 export const capText = (text: string, maxChars: number): string =>
   text.length <= maxChars ? text : text.slice(0, Math.max(0, maxChars - TRUNCATION_MARK.length)) + TRUNCATION_MARK
+
+/** Credential-named assignment (`GH_TOKEN=…`, `export DB_PASSWORD=…`). */
+const SECRET_ASSIGNMENT = /\b[A-Za-z0-9_]*(?:TOKEN|PASSWORD|PASSWD|SECRET|KEY)[A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|\$\((?:[^()]|\([^()]*\))*\)|[^\s;&|]*)/gi
+/** A value that only references another variable or command output holds no literal secret. */
+const REFERENCE_VALUE = /^["']?\$(?:\{\w+\}|\w+|\(.*\))["']?$/s
+
+/** Re-runnable command redaction (single implementation for every reader):
+ * a credential assignment keeps its variable name and drops a literal value
+ * (`NAME=***`); references (`"$(gh auth token)"`) stay
+ * verbatim. Everything else goes through the shared `maskSecrets`. Stashed
+ * assignments are restored after the token walk so it cannot split a quoted
+ * `$(…)` value. */
+export const maskCommandText = (command: string): string => {
+  const stash: string[] = []
+  const stashed = command.replace(SECRET_ASSIGNMENT, (assignment) => {
+    const eq = assignment.indexOf("=")
+    const value = assignment.slice(eq + 1)
+    stash.push(REFERENCE_VALUE.test(value) ? assignment : `${assignment.slice(0, eq)}=***`)
+    return `\u0000${stash.length - 1}\u0000`
+  })
+  return maskSecrets(stashed).replace(/\u0000(\d+)\u0000/g, (_, index) => stash[Number(index)])
+}
