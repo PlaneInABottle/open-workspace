@@ -140,7 +140,9 @@ export const readDigestBaselineFile = async (path: string): Promise<string | nul
  * read leniently on purpose so an older digest yields "absent", not zeros. */
 export const parseDigestBaseline = (text: string): Record<string, unknown> | null => {
   try {
-    return asRecord(JSON.parse(text) as unknown)
+    const record = asRecord(JSON.parse(text) as unknown)
+    if (record !== null && "schema" in record && record.schema !== DIGEST_SCHEMA) return null
+    return record
   } catch {
     return null
   }
@@ -241,7 +243,7 @@ export const toDigestJson = (
     schema: DIGEST_SCHEMA,
     generatedAt: options.generatedAt,
     window: options.window,
-    dir: options.dir,
+    dir: options.dir === null ? null : maskText(options.dir),
     metrics: digest.metrics,
     top: digest.top,
   }

@@ -60,6 +60,7 @@ describe("per-verb help", () => {
         io.restore()
       }
       expect(`${argv.join(" ")} → ${code}`).toBe(`${argv.join(" ")} → 2`)
+      expect(io.out.join("\n") + io.err.join("\n")).toContain("usage: ow <command>")
     }
     const sub = capture()
     let subCode = -1
@@ -96,6 +97,7 @@ describe("per-verb help", () => {
         io.restore()
       }
       expect(`${argv.join(" ")} → ${code}`).toBe(`${argv.join(" ")} → 2`)
+      expect(io.err.join("\n")).toContain("unknown option")
     }
   })
 

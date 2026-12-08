@@ -13,6 +13,7 @@ import {
   listSessions,
   logCoverage,
   maskDeep,
+  maskText,
   parseBytes,
   parseSince,
   readDigest,
@@ -124,8 +125,16 @@ export const VERB_HELP: Record<string, string[]> = {
     "exits: 0 ok, 1 structural, 2 usage",
     "example: ow show <session> --tree --since 1d",
   ],
-  meta: ["flags: --json", "exits: 0 ok, 1 no account for the session, 2 usage"],
-  reads: ["flags: --since, --json", "exits: 0 ok, 1 structural, 2 usage"],
+  meta: [
+    "flags: --json",
+    "exits: 0 ok, 1 no account for the session, 2 usage",
+    "example: ow meta <session> --json",
+  ],
+  reads: [
+    "flags: --since, --json",
+    "exits: 0 ok, 1 structural, 2 usage",
+    "example: ow reads <session> --since 1d",
+  ],
   last: [
     "prints cwd + the recorded command (secret values masked, names kept) for the newest exit-0 shell",
     "command whose text contains <pattern> (case-insensitive substring); identical command+cwd pairs collapse",
@@ -161,6 +170,8 @@ export const VERB_HELP: Record<string, string[]> = {
   version: [
     "flags: --json",
     "prints the sidecar identity of the running binary (version + sha8/time/dirty); no sidecar -> rebuild hint",
+    "exits: 0 ok, 2 usage",
+    "example: ow version --json",
   ],
 }
 
@@ -222,7 +233,7 @@ export const parseArgs = (argv: string[]): ParsedArgs => {
   let command: Command | null = null
   let sessionID: string | undefined
   const extra: string[] = []
-  const fail = (error: string): ParsedArgs => ({ command, sessionID, flags, error, extra })
+  const fail = (error: string): ParsedArgs => ({ command, sessionID, flags, error: maskText(error), extra })
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === "--help" || arg === "-h") {
@@ -260,12 +271,12 @@ export const parseArgs = (argv: string[]): ParsedArgs => {
     return fail(`unexpected argument: ${arg}`)
   }
   if (flags["--help"]) return { command, sessionID, flags, error: null, extra }
-  if (!command) return fail("command expected: doctor|sessions|show|meta|reads|last|version (--help)")
+  if (!command) return fail(`command expected: ${COMMANDS.join("|")} (--help)`)
   const since = typeof flags["--since"] === "string" ? parseSince(flags["--since"]) : undefined
   if (typeof flags["--since"] === "string" && since === null) return fail(`invalid --since: ${flags["--since"]} (${SINCE_TOKENS})`)
   const bytes = typeof flags["--bytes"] === "string" ? parseBytes(flags["--bytes"]) : undefined
   if (typeof flags["--bytes"] === "string" && bytes === null) return fail(`invalid --bytes: ${flags["--bytes"]} (512|1k|4k|1m)`)
-  if (typeof flags["--show"] === "string" && !Number.isFinite(Number(flags["--show"]))) {
+  if (typeof flags["--show"] === "string" && (!/^\d+$/.test(String(flags["--show"])) || Number(flags["--show"]) < 1 || !Number.isFinite(Number(flags["--show"])))) {
     return fail(`invalid --show: ${flags["--show"]} (line number expected)`)
   }
   return { command, sessionID, flags, error: null, extra }
@@ -334,7 +345,7 @@ export const run = async (argv: string[]): Promise<number> => {
     return 2
   }
   if (parsed.extra.length > 0) {
-    console.error(`ow: unexpected argument: ${parsed.extra[0]}`)
+    console.error(`ow: unexpected argument: ${maskText(parsed.extra[0])}`)
     console.error(helpText())
     return 2
   }
@@ -349,9 +360,13 @@ export const run = async (argv: string[]): Promise<number> => {
   const warnPruned = (firstTimestamp: string): void => warn(`log starts at ${firstTimestamp}; older records were pruned by the ring cap`)
 
   if (command === "doctor") {
+    if (positional !== undefined) {
+      console.error("ow: doctor takes no <session> argument (usage: ow doctor [--log <path>] [--db <path>] [--json])")
+      return 2
+    }
     for (const key of Object.keys(flags)) {
       if (!["--json", "--db", "--log"].includes(key)) {
-        console.error(`ow: ${key} cannot be used with doctor`)
+        console.error(`ow: ${maskText(key)} cannot be used with doctor`)
         return 2
       }
     }
@@ -367,9 +382,13 @@ export const run = async (argv: string[]): Promise<number> => {
   }
 
   if (command === "version") {
+    if (positional !== undefined) {
+      console.error("ow: version takes no <session> argument (usage: ow version [--json])")
+      return 2
+    }
     for (const key of Object.keys(flags)) {
       if (!["--json", "--help"].includes(key)) {
-        console.error(`ow: ${key} cannot be used with version`)
+        console.error(`ow: ${maskText(key)} cannot be used with version`)
         return 2
       }
     }
@@ -380,9 +399,13 @@ export const run = async (argv: string[]): Promise<number> => {
   }
 
   if (command === "sessions") {
+    if (positional !== undefined) {
+      console.error("ow: sessions takes no <session> argument (usage: ow sessions [--since <window>] [--dir <path>] [--json])")
+      return 2
+    }
     for (const key of Object.keys(flags)) {
       if (!["--since", "--dir", "--json", "--db", "--log"].includes(key)) {
-        console.error(`ow: ${key} cannot be used with sessions`)
+        console.error(`ow: ${maskText(key)} cannot be used with sessions`)
         return 2
       }
     }
@@ -414,7 +437,7 @@ export const run = async (argv: string[]): Promise<number> => {
   if (command === "last") {
     for (const key of Object.keys(flags)) {
       if (!["-n", "--failed", "--since", "--dir", "--log"].includes(key)) {
-        console.error(`ow: ${key} cannot be used with last`)
+        console.error(`ow: ${maskText(key)} cannot be used with last`)
         return 2
       }
     }
@@ -425,22 +448,27 @@ export const run = async (argv: string[]): Promise<number> => {
     const countRaw = flag(flags, "-n") ?? "1"
     const count = Number(countRaw)
     if (!/^\d+$/.test(countRaw) || count < 1) {
-      console.error(`ow: invalid -n: ${countRaw} (positive integer expected)`)
+      console.error(`ow: invalid -n: ${maskText(countRaw)} (positive integer expected)`)
       return 2
     }
     const text = await readLog(logPath)
     if (text === null) {
-      console.error(`ow: shell log unreadable (store: ${logPath})`)
+      console.error(`ow: shell log unreadable (store: ${maskText(logPath)})`)
       return 1
     }
     const failed = flags["--failed"] === true
     const sinceRaw = flag(flags, "--since")
     const sinceMs = parseSince(sinceRaw)
-    const window = sinceWindow(sinceRaw, sinceMs, Date.now())
-    if (window !== null) warn(windowNotice(window))
+    const now = Date.now()
+    const window = sinceWindow(sinceRaw, sinceMs, now)
+    if (window !== null) {
+      warn(windowNotice(window))
+      const coverage = logCoverage(await readLogBounds(logPath), sinceMs, now)
+      if (coverage?.pruned) warnPruned(coverage.firstTimestamp)
+    }
     const matches = findLast(text, { pattern: positional, count, failed, sinceMs, dir: flag(flags, "--dir") })
     if (matches.length === 0) {
-      console.error(`ow: no ${failed ? "failing" : "successful"} command matching "${positional}" ${storeWindow(logPath, window)}`)
+      console.error(`ow: no ${failed ? "failing" : "successful"} command matching "${maskText(positional)}" ${storeWindow(logPath, window)}`)
       return 1
     }
     console.log(formatLast(matches, failed))
@@ -453,7 +481,7 @@ export const run = async (argv: string[]): Promise<number> => {
   if (command === "repeats" || command === "retries") {
     for (const key of Object.keys(flags)) {
       if (!["-n", "--since", "--dir", "--json", "--log"].includes(key)) {
-        console.error(`ow: ${key} cannot be used with ${command}`)
+        console.error(`ow: ${maskText(key)} cannot be used with ${command}`)
         return 2
       }
     }
@@ -464,7 +492,7 @@ export const run = async (argv: string[]): Promise<number> => {
     const countRaw = flag(flags, "-n") ?? String(DEFAULT_GROUP_LIMIT)
     const count = Number(countRaw)
     if (!/^\d+$/.test(countRaw) || count < 1) {
-      console.error(`ow: invalid -n: ${countRaw} (positive integer expected)`)
+      console.error(`ow: invalid -n: ${maskText(countRaw)} (positive integer expected)`)
       return 2
     }
     // Rendered list cap: asking for more is honored as far as the cap allows,
@@ -473,7 +501,7 @@ export const run = async (argv: string[]): Promise<number> => {
     if (count > MAX_GROUP_LIMIT) warn(`-n ${count} capped to ${MAX_GROUP_LIMIT} (max groups)`)
     const text = await readLog(logPath)
     if (text === null) {
-      console.error(`ow: shell log unreadable (store: ${logPath})`)
+      console.error(`ow: shell log unreadable (store: ${maskText(logPath)})`)
       return 1
     }
     const sinceRaw = flag(flags, "--since")
@@ -493,6 +521,7 @@ export const run = async (argv: string[]): Promise<number> => {
       console.error(`ow: ${unrenderableWarning(parsed.invalid)}`)
       return 1
     }
+    if (parsed.invalid > 0) warn(`warn: ${unrenderableWarning(parsed.invalid)}`)
     const result = command === "repeats" ? repeats(parsed.rows, limit) : retries(parsed.rows, limit)
     if (json) {
       console.log(JSON.stringify(toGroupsJson(result, window, dir ?? null)))
@@ -507,7 +536,7 @@ export const run = async (argv: string[]): Promise<number> => {
   if (command === "digest") {
     for (const key of Object.keys(flags)) {
       if (!["--since", "--dir", "--baseline", "--json", "--log"].includes(key)) {
-        console.error(`ow: ${key} cannot be used with digest`)
+        console.error(`ow: ${maskText(key)} cannot be used with digest`)
         return 2
       }
     }
@@ -522,18 +551,18 @@ export const run = async (argv: string[]): Promise<number> => {
       // Unreadable file = environment problem (1); a readable file that is not
       // a digest object = bad flag value (2).
       if (baselineText === null) {
-        console.error(`ow: baseline unreadable (store: ${baselinePath})`)
+        console.error(`ow: baseline unreadable (store: ${baselineLabel(baselinePath)})`)
         return 1
       }
       baselineRecord = parseDigestBaseline(baselineText)
       if (baselineRecord === null) {
-        console.error(`ow: invalid baseline JSON: ${baselinePath} (a digest --json object expected)`)
+        console.error(`ow: invalid baseline JSON: ${baselineLabel(baselinePath)} (a digest --json object expected)`)
         return 2
       }
     }
     const text = await readLog(logPath)
     if (text === null) {
-      console.error(`ow: shell log unreadable (store: ${logPath})`)
+      console.error(`ow: shell log unreadable (store: ${maskText(logPath)})`)
       return 1
     }
     const sinceRaw = flag(flags, "--since")
@@ -551,6 +580,7 @@ export const run = async (argv: string[]): Promise<number> => {
       console.error(`ow: ${unrenderableWarning(parsed.invalid)}`)
       return 1
     }
+    if (parsed.invalid > 0) warn(`warn: ${unrenderableWarning(parsed.invalid)}`)
     const digest = digestOf(parsed.rows)
     const baseline = baselineRecord === null || baselinePath === undefined
       ? null
@@ -572,7 +602,7 @@ export const run = async (argv: string[]): Promise<number> => {
   if (command === "meta") {
     for (const key of Object.keys(flags)) {
       if (!["--json", "--db", "--log"].includes(key)) {
-        console.error(`ow: ${key} cannot be used with meta`)
+        console.error(`ow: ${maskText(key)} cannot be used with meta`)
         return 2
       }
     }
@@ -586,7 +616,7 @@ export const run = async (argv: string[]): Promise<number> => {
   if (command === "reads") {
     for (const key of Object.keys(flags)) {
       if (!["--since", "--json", "--db", "--log"].includes(key)) {
-        console.error(`ow: ${key} cannot be used with reads`)
+        console.error(`ow: ${maskText(key)} cannot be used with reads`)
         return 2
       }
     }
@@ -595,7 +625,7 @@ export const run = async (argv: string[]): Promise<number> => {
   if (command === "show") {
     for (const key of Object.keys(flags)) {
       if (!["--since", "--full", "--bytes", "--tree", "--flat", "--kind", "--tool", "--show", "--show-fails", "--json", "--db", "--log"].includes(key)) {
-        console.error(`ow: ${key} cannot be used with show`)
+        console.error(`ow: ${maskText(key)} cannot be used with show`)
         return 2
       }
     }
@@ -677,6 +707,7 @@ export const run = async (argv: string[]): Promise<number> => {
       const text = out.join("\n")
       console.log(json ? JSON.stringify({ session: sid, detail: text }) : text)
     } else {
+      if (json) console.log(JSON.stringify({ session: sid, detail: "" }))
       warn("no failed lines")
     }
     return 0

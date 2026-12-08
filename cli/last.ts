@@ -53,13 +53,23 @@ export const findLast = (
     const { command, workdir, timestamp, exitCode, sessionID } = record
     if (typeof command !== "string" || typeof workdir !== "string" || typeof timestamp !== "string") continue
     if (typeof exitCode !== "number" || (options.failed ? exitCode === 0 : exitCode !== 0)) continue
-    if (cutoff !== null && Date.parse(timestamp) < cutoff) continue
+    const at = Date.parse(timestamp)
+    if (cutoff !== null && !(at >= cutoff)) continue
     if (options.dir && !workdir.startsWith(options.dir)) continue
     rows.push({ command, workdir, timestamp, sessionID: typeof sessionID === "string" ? sessionID : "", exitCode })
   }
-  rows.sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+  rows.sort((a, b) => {
+    const ta = Date.parse(a.timestamp)
+    const tb = Date.parse(b.timestamp)
+    const aValid = Number.isFinite(ta)
+    const bValid = Number.isFinite(tb)
+    if (aValid && bValid) return tb - ta
+    if (aValid) return -1
+    if (bValid) return 1
+    return 0
+  })
   const candidates = rows
-    .map((row) => ({ ...row, command: maskCommand(row.command) }))
+    .map((row) => ({ ...row, command: maskCommand(row.command), workdir: maskCommand(row.workdir) }))
     .filter((row) => withoutHeredocBody(row.command).toLowerCase().includes(needle) && !isOwInvocation(row.command))
   // Token-position matches win outright; plain substring hits (outside heredoc
   // bodies) are the fallback.
@@ -80,7 +90,7 @@ export const findLast = (
 export const formatLast = (matches: LastMatch[], failed = false): string =>
   matches
     .map((m) =>
-      [`# cwd: ${m.workdir}`, `# at: ${m.timestamp}  session: ${m.sessionID}${failed ? `  exit: ${m.exitCode}` : ""}`, m.command].join("\n"),
+      [`# cwd: ${maskCommand(m.workdir)}`, `# at: ${m.timestamp}  session: ${m.sessionID}${failed ? `  exit: ${m.exitCode}` : ""}`, m.command].join("\n"),
     )
     .join("\n\n")
 

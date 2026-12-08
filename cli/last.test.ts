@@ -114,6 +114,9 @@ describe("ow last CLI", () => {
       console.error = orig
     }
     expect(errs.join("\n")).toContain('no successful command matching "nope-nothing"')
+    expect(errs.join("\n")).toContain("last needs a <pattern>")
+    expect(errs.join("\n")).toContain("invalid -n: 0 (positive integer expected)")
+    expect(errs.join("\n")).toContain("--json cannot be used with last")
   })
 })
 

@@ -366,7 +366,8 @@ describe("joinSession sidecar prefilter (parse-cost only, completeness identical
       const { joinSession } = await import("./join")
       const actual = await joinSession({ sessionID: target, logPath: log, dbPath: joinPath(dir, "missing.db") })
       expect(actual.records).toHaveLength(expected.length)
-      expect(JSON.stringify(actual.records.map(({ intent: _i, taskRef: _t, ...rest }) => rest))).toBe(JSON.stringify(expected))
+      const expectedWithModel = expected.map((dict) => ({ ...dict, model: null }))
+      expect(JSON.stringify(actual.records.map(({ intent: _i, taskRef: _t, ...rest }) => rest))).toBe(JSON.stringify(expectedWithModel))
       expect(expected.length).toBe(3)
     } finally {
       const { rm } = await import("node:fs/promises")

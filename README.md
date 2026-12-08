@@ -2,13 +2,13 @@
 
 Keep your own coding agent. OpenWorkspace shows what it actually did — locally, without replacing your harness.
 
-- **`ow` CLI** — read-only session observer (`sessions`, `show`, `meta`, `reads`, `doctor`, `version`).
+- **`ow` CLI** — read-only session observer (`sessions`, `show`, `meta`, `reads`, `last`, `repeats`, `retries`, `digest`, `doctor`, `version`).
 
 **Source preview — no packaged release yet.** `ow` is bun-only and built manually. This is not a Node-free installer.
 
 ## Develop from source
 
-Prerequisites: [bun](https://bun.sh) for the `ow` CLI; pnpm 11.24.0 for skill-pack generation.
+Prerequisites: [bun](https://bun.sh) for the `ow` CLI; pnpm 11.24.0 for skill-pack generation; node (skill-pack script) and python3 (`pnpm ow:fresh` check) on PATH.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -52,7 +52,7 @@ The CLI reads application checkouts but never writes them and never reads secret
 ## Verify
 
 ```sh
-bun test cli/                     # ow CLI suites (bun-only)
+bun test cli/ test/              # ow CLI suites (bun-only) + skill-pack suites
 pnpm audit
 ```
 

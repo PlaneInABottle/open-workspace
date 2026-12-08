@@ -254,19 +254,20 @@ describe("digest CLI", () => {
     const dir = await mkdtemp(join(tmpdir(), "ow-digest-errors-"))
     const badJson = join(dir, "bad.json")
     await writeFile(badJson, "not json")
-    const cases: [string[], number][] = [
-      [["digest", "--since", "bogus", "--log", path], 2],
-      [["digest", "--dir"], 2],
-      [["digest", "ses_x", "--log", path], 2],
-      [["digest", "--db", "x.db", "--log", path], 2],
-      [["digest", "--baseline", badJson, "--log", path], 2],
-      [["digest", "--log", "/nonexistent/shell-events.jsonl"], 1],
-      [["digest", "--baseline", join(dir, "missing.json"), "--log", path], 1],
-      [["doctor", "--since", "1d"], 2],
+    const cases: [string[], number, string][] = [
+      [["digest", "--since", "bogus", "--log", path], 2, "invalid --since: bogus"],
+      [["digest", "--dir"], 2, "value expected: --dir"],
+      [["digest", "ses_x", "--log", path], 2, "digest takes no <session> argument"],
+      [["digest", "--db", "x.db", "--log", path], 2, "--db cannot be used with digest"],
+      [["digest", "--baseline", badJson, "--log", path], 2, "invalid baseline JSON"],
+      [["digest", "--log", "/nonexistent/shell-events.jsonl"], 1, "shell log unreadable"],
+      [["digest", "--baseline", join(dir, "missing.json"), "--log", path], 1, "baseline unreadable"],
+      [["doctor", "--since", "1d"], 2, "ow: --since can only be used with sessions, show, reads, last, repeats, retries, digest"],
     ]
-    for (const [argv, code] of cases) {
+    for (const [argv, code, marker] of cases) {
       const result = await captureRun(argv)
       expect(argv.join(" ") + " -> " + result.code).toBe(argv.join(" ") + " -> " + code)
+      expect(result.err).toContain(marker)
     }
     const db = await captureRun(["digest", "--db", "x.db", "--log", path])
     expect(db.err).toContain("--db cannot be used with digest")

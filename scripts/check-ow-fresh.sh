@@ -4,6 +4,10 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 missing — ow:fresh needs python3 on PATH"
+  exit 2
+fi
 if [ ! -x cli/ow ] || [ ! -f cli/ow.build.json ]; then
   echo "build info missing — run pnpm ow:build"
   exit 2

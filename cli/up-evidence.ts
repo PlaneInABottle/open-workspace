@@ -10,7 +10,7 @@
  * (`--password hunter2`) → `***`; provider prefixes (ghp_/sk-/xox-) and
  * ≥32-hex bodies → `***`; a bare part containing a secret word → `***`.
  * Shape is preserved (same part count/order), values drop. */
-const SECRET_WORD = /password|secret|api[_-]?key|bearer|token|credential|private[_-]?key|authorization/i
+const SECRET_WORD = /passwd|password|secret|api[_-]?key|bearer|token|credential|private[_-]?key|authorization/i
 const PROVIDER_PREFIX = /^(ghp_|gho_|ghu_|ghs_|sk-(live|test)-|xox[bpas]-|Bearer\s|eyJ[A-Za-z0-9_-]{8,})/
 
 /** B3 mask list (shared with the evidence mask; single source). */
@@ -30,13 +30,13 @@ export const maskSecretToken = (token: string, prevIsSecretFlag: boolean): strin
     return token
   }
   if (prevIsSecretFlag) return "***"
-  if (/^(-{1,2}[A-Za-z0-9_-]*password|^(-{1,2}[A-Za-z0-9_-]*secret)|(-{1,2}[A-Za-z0-9_-]*token))$/i.test(token)) return token
+  if (/^(-{1,2}[A-Za-z0-9_-]*password|^(-{1,2}[A-Za-z0-9_-]*passwd)|^(-{1,2}[A-Za-z0-9_-]*secret)|(-{1,2}[A-Za-z0-9_-]*token))$/i.test(token)) return token
   if (SECRET_WORD.test(token) || /^[0-9a-fA-F]{32,}$/.test(token) || PROVIDER_PREFIX.test(token)) return "***"
   return token
 }
 
 const isSecretFlag = (token: string): boolean =>
-  /^(-{1,2})?[A-Za-z0-9_-]*(password|secret|api[_-]?key|bearer|token|credential|private[_-]?key|authorization)$/i.test(token) &&
+  /^(-{1,2})?[A-Za-z0-9_-]*(passwd|password|secret|api[_-]?key|bearer|token|credential|private[_-]?key|authorization)$/i.test(token) &&
   !token.includes("=")
 
 /** B3 secret-flag test (shared with the evidence mask; single source). */
@@ -51,7 +51,9 @@ export const TRUNCATION_MARK = "…[truncated]"
  * All regexes are linear (no O(n²) backtracking). Shapeless bare values
  * like `hunter2` are not masked — sentinel tests place them in a shape. */
 export const maskSecrets = (text: string): string => {
-  const afterBearer = text.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer ***")
+  const afterBearer = text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer ***")
+    .replace(/(:\/\/[^:\s/@]+:)[^@\s/]+@/g, "$1***@")
   const looksSecretKey = (token: string): boolean =>
     SECRET_WORD_PATTERN.test(token.replace(/^["']+|["':=]+$/g, ""))
   /** While masking a value, keeps the surrounding quote/punctuation (`"hunter2",`
@@ -64,12 +66,36 @@ export const maskSecrets = (text: string): string => {
   const parts = afterBearer.split(/(\s+)/)
   let prev = ""
   let maskNext = false
+  let quoteMask: string | null = null
+  const closingIndex = (token: string, quote: string, from: number): number => {
+    for (let i = from; i < token.length; i += 1) {
+      if (token[i] === quote && token[i - 1] !== "\\") return i
+    }
+    return -1
+  }
   return parts
     .map((part) => {
-      if (part.length === 0 || /^\s+$/.test(part)) return part
+      if (part.length === 0 || /^\s+$/.test(part)) return quoteMask === null ? part : ""
       let masked: string
-      if (maskNext) {
-        masked = maskWord(part)
+      const stripped = part.replace(/^\W+|\W+$/g, "")
+      if (quoteMask !== null) {
+        const closeIdx = closingIndex(part, quoteMask, 0)
+        if (closeIdx >= 0) {
+          masked = part.slice(closeIdx)
+          quoteMask = null
+        } else {
+          masked = ""
+        }
+      } else if (maskNext && /^[:=]+$/.test(part)) {
+        masked = part
+      } else if (maskNext) {
+        const quote = part.startsWith("\"") || part.startsWith("'") ? part[0] : null
+        if (quote !== null && closingIndex(part, quote, 1) < 0) {
+          masked = `${quote}***`
+          quoteMask = quote
+        } else {
+          masked = maskWord(part)
+        }
         maskNext = false
       } else if (part.includes("=") && !/^[:=]+$/.test(part)) {
         masked = maskSecretToken(part, isSecretFlagToken(prev))
@@ -84,8 +110,8 @@ export const maskSecrets = (text: string): string => {
         maskNext = true
       } else if (
         SECRET_WORD_PATTERN.test(part) ||
-        /^[0-9a-fA-F]{32,}$/.test(part) ||
-        PROVIDER_PREFIX_PATTERN.test(part)
+        /^[0-9a-fA-F]{32,}$/.test(stripped) ||
+        PROVIDER_PREFIX_PATTERN.test(stripped)
       ) {
         masked = maskWord(part)
       } else {

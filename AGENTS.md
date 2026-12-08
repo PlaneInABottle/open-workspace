@@ -30,12 +30,12 @@ Keep development routing proportional: ordinary CLI behavior and clear feature w
 
 ## Verified source commands
 
-Bun is the only runtime; `bun test cli/` is the test gate. Run package scripts **from this source directory**, never an application's directory:
+Bun is the only runtime; `bun test cli/ test/` is the test gate. Run package scripts **from this source directory**, never an application's directory:
 
 ```sh
-bun test cli/            # CLI suites (unit + contract)
+bun test cli/ test/     # CLI suites (unit + contract) + skill-pack suites
 pnpm ow:build            # compile cli/cli.ts → cli/ow (+ cli/ow.build.json sidecar)
-pnpm ow:test             # same as bun test cli/
+pnpm ow:test             # same as bun test cli/ test/
 pnpm ow:fresh            # fresh/stale check for the built binary
 pnpm ow:skill-install    # skills/ow/SKILL.md → ~/.agents/skills/ow/SKILL.md (single source; never hand-edit the copy)
 pnpm ow:parity           # scripts/check-ow-parity.sh [<old> <new>] (migration gate; default: pinned baseline vs cli/ow)

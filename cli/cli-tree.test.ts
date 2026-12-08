@@ -56,7 +56,7 @@ describe("cli routing", () => {
     expect(parseArgs(["show", "--since", "bogus"]).error).toContain("invalid --since")
     expect(parseArgs(["show", "--since", "30s"]).error).toContain("invalid --since")
     expect(parseArgs(["show", "--bytes", "bogus"]).error).toContain("invalid --bytes")
-    expect(parseArgs([]).error).toContain("command expected")
+    expect(parseArgs([]).error).toBe(`command expected: ${COMMANDS.join("|")} (--help)`)
   })
 
   test("parseArgs rejects retired supervision verbs, flags and the -d alias", () => {
@@ -70,14 +70,20 @@ describe("cli routing", () => {
 })
 
 describe("--since readers guard + window envelope", () => {
-  const capture = (): { err: string[]; restore: () => void } => {
+  const capture = (): { out: string[]; err: string[]; restore: () => void } => {
+    const out: string[] = []
     const err: string[] = []
     const saved = console.error
+    const savedLog = console.log
+    console.log = (...args: unknown[]): void => {
+      out.push(args.map(String).join(" "))
+    }
     console.error = (...args: unknown[]): void => {
       err.push(args.map(String).join(" "))
     }
-    return { err, restore: () => {
+    return { out, err, restore: () => {
       console.error = saved
+      console.log = savedLog
     } }
   }
 
@@ -213,6 +219,7 @@ describe("--since readers guard + window envelope", () => {
         io.restore()
       }
       expect(`${argv.join(" ")} → ${code}`).toBe(`${argv.join(" ")} → 2`)
+      expect(io.out.join("\n") + io.err.join("\n")).toContain("usage: ow <command>")
     }
   })
 })

@@ -8,7 +8,7 @@
  * Masking (`maskCommand`) runs when a group is built for output (human and
  * --json alike), never on the grouping key. */
 
-import { formatDuration, isRenderableRecord, storeWindow, windowNotice, type SinceWindow } from "./join"
+import { formatDuration, isRenderableRecord, maskText, storeWindow, windowNotice, type SinceWindow } from "./join"
 import { atCommandPosition, maskCommand } from "./last"
 
 export const DEFAULT_GROUP_LIMIT = 10
@@ -138,7 +138,8 @@ const baseOf = (raw: string, rows: ShellRow[]): Base => {
     if (row.durationMs === null) untimed += 1
     else durationMs += row.durationMs
   }
-  return { command: maskCommand(raw), ...dirStats(rows), count: rows.length, durationMs, untimed }
+  const stats = dirStats(rows)
+  return { command: maskCommand(raw), ...stats, primaryWorkdir: maskText(stats.primaryWorkdir), count: rows.length, durationMs, untimed }
 }
 
 const byCommand = (rows: ShellRow[]): [string, ShellRow[]][] => {
@@ -348,7 +349,7 @@ export const toGroupsJson = (
   dir: string | null,
 ): { window: SinceWindow | null; dir: string | null; totals: { records: number; groups: number }; groups: RepeatsGroup[] | RetriesGroup[] } => ({
   window,
-  dir,
+  dir: dir === null ? null : maskText(dir),
   totals: result.totals,
   groups: result.groups,
 })

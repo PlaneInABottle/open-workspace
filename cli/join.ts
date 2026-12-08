@@ -78,6 +78,17 @@ export const maskJsonText = (text: string): string => {
   }
 }
 
+const maskSecretSubtree = (item: unknown): unknown => {
+  if (typeof item === "string") return item.length > 0 ? "***" : item
+  if (Array.isArray(item)) return item.map((entry) => maskSecretSubtree(entry))
+  if (typeof item === "object" && item !== null) {
+    const out: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(item)) out[key] = maskSecretSubtree(entry)
+    return out
+  }
+  return item
+}
+
 /** Deep value walk for `--json`/`--flat`: strings are masked, JSON shape and
  * key names are preserved — never a regex over serialized JSON. */
 export const maskDeep = <T>(value: T): T => {
@@ -89,7 +100,7 @@ export const maskDeep = <T>(value: T): T => {
       // A value under a secret-named key is a secret whatever its shape (the
       // whitespace token walk alone can mistake a bare value ending in
       // "password" for a flag and leave it verbatim).
-      out[key] = SECRET_WORD_PATTERN.test(key) && typeof item === "string" && item.length > 0 ? "***" : maskDeep(item)
+      out[key] = SECRET_WORD_PATTERN.test(key) ? maskSecretSubtree(item) : maskDeep(item)
     }
     return out as T
   }
@@ -303,7 +314,7 @@ export const joinSession = async (options: {
   }
   if (!rows) {
     warnings.push("message table unavailable — records emitted without intent")
-    return { records: sidecar.map((record) => ({ ...record, intent: null, taskRef: null })), warnings, logUnreadable, invalid }
+    return { records: sidecar.map((record) => ({ ...record, intent: null, taskRef: null, model: null })), warnings, logUnreadable, invalid }
   }
   return { records: sidecar.map((record) => attachIntent(record, rows)), warnings, logUnreadable, invalid }
 }
@@ -411,8 +422,11 @@ export const parseAmountUnit = (
 }
 
 /** Parse --since windows like 30m, 3h, 2d into milliseconds. */
-export const parseSince = (value: string | undefined): number | null =>
-  parseAmountUnit(value, /^(\d+)\s*([mhdw])$/i, { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 })
+export const parseSince = (value: string | undefined): number | null => {
+  const ms = parseAmountUnit(value, /^(\d+)\s*([mhdw])$/i, { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 })
+  if (ms === null || ms <= 0 || !Number.isFinite(ms) || ms > 8_640_000_000_000_000) return null
+  return ms
+}
 
 /** Shared `--since` example tokens (single source for help + invalid
  * messages; doc==code greps pin them). The grammar accepts any
@@ -425,8 +439,10 @@ export type SinceWindow = { since: string; cutoff: string }
 
 /** Freeze a requested window against `now` (injectable for determinism). */
 export const sinceWindow = (raw: string | undefined, windowMs: number | null | undefined, now: number): SinceWindow | null => {
-  if (raw === undefined || windowMs === null || windowMs === undefined) return null
-  return { since: raw, cutoff: new Date(now - windowMs).toISOString() }
+  if (raw === undefined || windowMs === null || windowMs === undefined || windowMs <= 0 || !Number.isFinite(windowMs) || !Number.isFinite(now)) return null
+  const cutoff = new Date(now - windowMs)
+  if (Number.isNaN(cutoff.getTime())) return null
+  return { since: raw, cutoff: cutoff.toISOString() }
 }
 
 /** Human-only stderr notice naming the applied window (stdout stays clean). */
@@ -435,7 +451,7 @@ export const windowNotice = (window: SinceWindow): string => `window: --since ${
 /** Honest-empty scope chip: names the searched store + the applied window
  * (`all` when unwindowed). Composes with existing suffixes, never replaces. */
 export const storeWindow = (store: string, window: SinceWindow | null): string =>
-  `(store: ${store}; window: ${window?.since ?? "all"})`
+  `(store: ${maskText(store)}; window: ${window?.since ?? "all"})`
 
 export const filterSince = (records: EnrichedRecord[], windowMs: number | null, now = Date.now()): EnrichedRecord[] => {
   if (!windowMs) return [...records].sort((a, b) => timeOf(a) - timeOf(b))
@@ -534,7 +550,7 @@ export const listSessions = async (options: {
     text = await readFile(options.logPath ?? DEFAULT_LOG_PATH, "utf8")
   } catch (error) {
     const logPath = options.logPath ?? DEFAULT_LOG_PATH
-    options.warnings?.push(`shell log unreadable (${logPath}): ${String(error).slice(0, 160)}`)
+    options.warnings?.push(`shell log unreadable (${maskText(logPath)}): ${maskText(String(error).slice(0, 160))}`)
     return []
   }
   const by = new Map<string, { commands: number; fileEdits: number; fails: number; first: string | null; last: string | null; workdir: string | null }>()
@@ -690,8 +706,8 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
       const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null)
       const meta: SessionMeta = {
         ...empty,
-        title: typeof row.title === "string" ? row.title : null,
-        directory: typeof row.directory === "string" ? row.directory : null,
+        title: typeof row.title === "string" ? maskText(row.title) : null,
+        directory: typeof row.directory === "string" ? maskText(row.directory) : null,
         cost: num(row.cost),
         tokens: {
           input: num(row.tokens_input) ?? 0, output: num(row.tokens_output) ?? 0,
@@ -723,7 +739,8 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
                 const text = asDict(part)?.text
                 if (typeof text === "string" && text.trim().length > 0) {
                   const single = text.replace(/\s+/g, " ").trim()
-                  meta.lastWord = single.length > 500 ? single.slice(0, 500) : single
+                  const maskedSingle = maskText(single)
+                  meta.lastWord = maskedSingle.length > 500 ? maskedSingle.slice(0, 500) : maskedSingle
                   break
                 }
               }
@@ -739,7 +756,7 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
       try {
         const modelRows = db.query("SELECT DISTINCT json_extract(data,'$.model.id') AS m FROM session_message WHERE session_id = ? AND type = 'assistant' AND m IS NOT NULL LIMIT 10").all(options.sessionID) as { m: unknown }[]
         for (const row of modelRows) {
-          if (typeof row.m === "string" && !meta.models.includes(row.m)) meta.models.push(row.m)
+          if (typeof row.m === "string" && !meta.models.includes(maskText(row.m))) meta.models.push(maskText(row.m))
         }
       } catch {
         // models are best-effort
@@ -749,7 +766,7 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
       db.close()
     }
   } catch (error) {
-    return { meta: null, warning: `meta unreadable: ${String(error).slice(0, 120)}` }
+    return { meta: null, warning: `meta unreadable: ${maskText(String(error).slice(0, 120))}` }
   }
 }
 
@@ -990,8 +1007,11 @@ export const formatGrouped = (groups: TaskGroup[], full = false, withSession = f
 }
 
 /** Parse byte budgets like 512, 1k, 4k, 1m. */
-export const parseBytes = (value: string | undefined): number | null =>
-  parseAmountUnit(value, /^(\d+)\s*([km]?)$/i, { "": 1, k: 1024, m: 1024 * 1024 })
+export const parseBytes = (value: string | undefined): number | null => {
+  const bytes = parseAmountUnit(value, /^(\d+)\s*([km]?)$/i, { "": 1, k: 1024, m: 1024 * 1024 })
+  if (bytes === null || bytes < 1 || !Number.isFinite(bytes)) return null
+  return bytes
+}
 
 /** Full drill-down for one collapsed line: every stored variant, unclipped unless budgeted. */
 export const showLine = (groups: TaskGroup[], ref: number, sectionBudget?: number): string => {

@@ -139,7 +139,7 @@ export const loadTreeRecords = async (options: {
     if (by.has(id)) return
     const r = await joinSession({ sessionID: id, dbPath: options.dbPath, logPath: options.logPath, sinceMs: options.sinceMs ?? null, now: options.now })
     by.set(id, r.records)
-    warnings.push(...r.warnings)
+    for (const warning of r.warnings) if (!warnings.includes(warning)) warnings.push(warning)
     invalid += r.invalid
   }
   await fetch(options.sessionID)

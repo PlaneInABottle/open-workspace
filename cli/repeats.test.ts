@@ -385,19 +385,21 @@ describe("dispatch and flags", () => {
   })
 
   test("guards: session positional, --db, bad -n, unknown flags, bad --since (exit 2)", async () => {
-    for (const argv of [
-      ["repeats", "ses_x"],
-      ["retries", "ses_x"],
-      ["repeats", "--db", "x.db"],
-      ["repeats", "-n", "0"],
-      ["repeats", "-n", "abc"],
-      ["retries", "-n", "-1"],
-      ["repeats", "--bogus"],
-      ["repeats", "--failed"],
-      ["repeats", "--since", "bogus"],
-    ]) {
+    const guardCases: [string[], string][] = [
+      [["repeats", "ses_x"], "takes no <session> argument"],
+      [["retries", "ses_x"], "takes no <session> argument"],
+      [["repeats", "--db", "x.db"], "--db cannot be used with repeats"],
+      [["repeats", "-n", "0"], "invalid -n: 0 (positive integer expected)"],
+      [["repeats", "-n", "abc"], "invalid -n: abc (positive integer expected)"],
+      [["retries", "-n", "-1"], "invalid -n: -1 (positive integer expected)"],
+      [["repeats", "--bogus"], "unknown option"],
+      [["repeats", "--failed"], "--failed cannot be used with repeats"],
+      [["repeats", "--since", "bogus"], "invalid --since: bogus"],
+    ]
+    for (const [argv, marker] of guardCases) {
       const result = await captureRun(argv)
       expect(argv.join(" ") + " → " + result.code).toBe(argv.join(" ") + " → 2")
+      expect(result.err).toContain(marker)
     }
     const db = await captureRun(["repeats", "--db", "x.db"])
     expect(db.err).toContain("--db cannot be used with repeats")

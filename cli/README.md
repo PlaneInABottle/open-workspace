@@ -18,12 +18,12 @@ live under `plugins/` (`pnpm build-skill-packs`).
 `cli/` runs **only** under bun. Sources use `bun:sqlite`,
 `Bun.spawn`, `Bun.file`/`Bun.serve`, and `bun:test` irreducibly — no
 node port (no dual-runtime abstraction by design). There is no typecheck
-gate for `cli/`; `bun test cli/` is the gate.
+gate for `cli/`; `bun test cli/ test/` is the gate.
 
 ```sh
-bun test cli/            # CLI suites (unit + contract)
+bun test cli/ test/     # CLI suites (unit + contract) + skill-pack suites
 pnpm ow:build            # compile cli/cli.ts → cli/ow (+ cli/ow.build.json sidecar)
-pnpm ow:test             # same as bun test cli/
+pnpm ow:test             # same as bun test cli/ test/
 pnpm ow:fresh            # fresh/stale check for the built binary
 pnpm ow:skill-install    # copy skills/ow/SKILL.md → ~/.agents/skills/ow/SKILL.md (--check: report stale)
 pnpm ow:parity           # scripts/check-ow-parity.sh [<old> <new>] (migration gate; default: pinned baseline vs cli/ow)
@@ -31,8 +31,8 @@ pnpm ow:parity           # scripts/check-ow-parity.sh [<old> <new>] (migration g
 
 ## Build / symlink / freshness
 
-- Build output `cli/ow` (plus temp `cli/ow.cmp` and sidecar
-  `cli/ow.build.json`) is gitignored (`/cli/ow*`) — never commit the binary.
+- Build output `cli/ow` (plus sidecar `cli/ow.build.json`) is
+  gitignored (`/cli/ow*`) — never commit the binary.
 - `~/.local/bin/ow` symlinks to `<product>/cli/ow`. Rebuilds are manual
   (`pnpm ow:build`), matching the previous binary discipline.
 - `pnpm ow:fresh` compares the sidecar `{sha,dirty}` against current `HEAD`
@@ -50,8 +50,9 @@ pnpm ow:parity           # scripts/check-ow-parity.sh [<old> <new>] (migration g
   `version --json` is checked by exit code and envelope keys (build identity
   differs by construction). The nine retired supervision verbs must exit 2 with
   the usage text on stdout and an empty stderr. Fixtures:
-  `cli/parity-fixtures/` (sanitized, all record kinds; the reader contract is
-  pinned by `cli/schema-contract.test.ts`). Not covered: build identity
+  `cli/parity-fixtures/` (hand-written synthetic fixture, all record
+  kinds; no real-store bytes in this repo; the reader contract is pinned
+  by `cli/schema-contract.test.ts`). Not covered: build identity
   values, the `show`/`meta`/`reads`/`last`/`tree` surfaces, and
   real-store output.
   Default run (`pnpm ow:parity`) compares against a pinned pre-coverage
@@ -111,11 +112,13 @@ The sidecar record carries `messageID` (null for old rows), which keys into Open
 # exit codes: 0 ok, 1 structural failure, 2 usage error; always non-interactive
 ```
 
-No bun fallback needed for reading: `ow` is compiled from `cli/cli.ts`
-(`pnpm ow:build` → `cli/ow`, darwin-arm64; linux-x64 build is a follow-up).
-Direct `bun doctor.ts` / `bun join.ts <session>
-[--tree] ...` invocations remain as fallback and share the same
-tree loader (`tree.ts`); `ow` subcommands map 1:1 to those views.
+`ow` is compiled for the host machine by `scripts/build-ow.sh`
+(`bun build --compile ./cli/cli.ts --outfile cli/ow`), so the binary
+matches the build host's OS/architecture — rebuild on each host.
+There is no `bun join.ts` fallback: `join.ts` has no main entry and
+cannot be run directly. Direct `bun doctor.ts` remains possible but
+runs defaults-only: it calls `doctor()` with the default paths (no
+`--log`/`--db` flags) and prints the doctor checks.
 
 `join.ts` is fail-soft for the intent join: an unreadable DB or a missing message table yields records with `intent: null` plus a stderr warning, never a crash. Sidecar records for a session that is no longer in the store (pruned or replaced DB) are still rendered, with the explicit warning `session not in db (pruned); task labels unavailable`. An unreadable shell log is not a degrade: `sessions`/`reads` exit 1, print the warning to stderr, and carry it in the additive `warnings` array of their `--json` envelopes (stdout stays parse-clean). The DB schema is OpenCode-internal; if a future version moves the table, only intent attachment degrades — shell logging is unaffected.
 
@@ -126,8 +129,12 @@ the input row count. Repeated commands group by signature key.
 `--since` windows
 announce themselves (`window: --since <raw> (cutoff <ISO>)` on stderr,
 human only) and ride `--json` as the additive `window: {since, cutoff}`
-(or null); empty renders stay honest (`no X (store: …; window: …)`
-naming the searched store, never a silent blank or a false empty).
+(or null); empty renders stay honest and are never a silent blank or a
+false empty: `sessions` prints the plain line `no sessions` and `reads`
+prints `no read records` (no store naming; each prints nothing on
+stdout when warnings were emitted), while `show`, `repeats`, `retries`
+and `digest` render `no … (store: …; window: …)` naming the searched
+store.
 
 `sessions --json` also carries the additive `coverage` object (or null when
 the log has no readable bounds):
@@ -274,7 +281,9 @@ strings, so the `doctor --json` `{checks, identity}` shape is unchanged. The `ri
 cannot tell you: `binding line cap 50k` or `binding byte cap 100MB` (whichever
 fill is higher), the `oldest`/`newest` record timestamps actually present, and
 the count of `unparseable line(s)` (corrupt lines are skipped by every reader).
-Reading the bounds scans the whole log once (measured 140–170 ms on a 73 MB store). `ow doctor --json` adds the build `identity`
+Reading the bounds reads only the head and tail 64 KiB windows of the
+log: the first timestamp comes from the head window and the last from
+the tail window (unparseable boundary lines are skipped). `ow doctor --json` adds the build `identity`
 envelope beside `checks`: `installed` (the running binary's sidecar:
 short-8 `sha8`/`binary8`, `dirty`, `time` — null with no sidecar).
 Human output prints plain `identity:` lines outside the check lines, so
@@ -299,7 +308,5 @@ If it doesn't prove useful, it doesn't ship.
 From the product repo root:
 
 ```sh
-bun test cli/
+bun test cli/ test/
 ```
-
-OpenCode's V2 plugin guide documents `ctx.tool.hook("execute.before" | "execute.after")`; the test harness checks the registered callbacks and serialization without starting or restarting the OpenCode service. Actual service plugin loading requires the user to apply the snippet and reload/restart OpenCode (manual step — this change does not restart any service).

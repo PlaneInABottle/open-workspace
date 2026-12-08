@@ -1,6 +1,6 @@
 ---
 name: openworkspace-development
-description: Develop and verify the ow CLI itself across its verbs, wait/ownership gates, redaction and skill packs. Use for CLI changes and project-local QA, not onboarding a user's application or operating its real services.
+description: Develop and verify the ow CLI itself across its verbs, redaction and skill packs. Use for CLI changes and project-local QA, not onboarding a user's application or operating its real services.
 ---
 
 # OpenWorkspace development
@@ -9,23 +9,21 @@ Follow [the development guide](../../../AGENTS.md) for canonical commands, safet
 
 ## Preflight
 
-Identify the changed boundary: dispatch/flags, wait/ownership, redaction, supervision lifecycle, or skill packs. Read its actual implementation and nearest tests. Record allowed files and existing runtime ownership in the session. An application checkout under test is read-only data, never an edit target.
+Identify the changed boundary: dispatch/flags, redaction, or skill packs. Read its actual implementation and nearest tests. Record allowed files and existing runtime ownership in the session. An application checkout under test is read-only data, never an edit target.
 
 ## Development loop
 
 1. Define the smallest observable acceptance scenario and its denial/preservation case.
 2. Implement the bounded change. Keep an existing implementation owner through edit/test/fix. Use specialized guidance only for the affected surface; a skill does not expand the role's authority.
-3. Run the affected native checks from `AGENTS.md` (`bun test cli/`). Reuse unchanged PASS evidence. A passing handler unit test is insufficient for changed dispatch, flags, or wait behavior.
+3. Run the affected native checks from `AGENTS.md` (`bun test cli/ test/`). Reuse unchanged PASS evidence. A passing handler unit test is insufficient for changed dispatch, flags, or wait behavior.
 4. At the behavior boundary, exercise the actual binary built from the changed source as described below. Report observed results and unimplemented boundaries separately.
 5. A milestone lands only on evidence pulled from a real run, never on implementation claims — record the evidence with the change or it didn't happen.
 
 ## Actual interface checks
 
-**CLI verbs (read-only, redaction, containment):** prove a read-only verb by execution trace (no write/spawn on the path) plus a byte-identity check on the artifacts it claims not to touch. Compose summaries only from existing readers; a new collector inside a rendering verb re-opens the secret boundary. The redaction order is fixed — secret mask → absolute-path fold → short-8 for revs/digests → fence neutralization — and the whitespace-token masker never runs over compact JSON: parse first, walk values, re-stringify (wrong order silently corrupts structure while still exiting 0). Fenced blocks are always valid JSON or absent — an absent section emits a plain line, never a fenced `json` wrapper around placeholder text. File-writing flags validate the target before any tmp creation, refuse `.`/empty/directory/symlinked-parent targets through realpath containment, and echo basenames only. A flag accepted by one verb exits 2 on every other verb — never a silent no-op that still performs the action (seen: `down --bundle` executed stop).
+**CLI verbs (read-only, redaction, containment):** prove a read-only verb by execution trace (no write/spawn on the path) plus a byte-identity check on the artifacts it claims not to touch. Compose summaries only from existing readers; a new collector inside a rendering verb re-opens the secret boundary. The redaction order is fixed — secret mask → absolute-path fold → short-8 for revs/digests → fence neutralization — and the whitespace-token masker never runs over compact JSON: parse first, walk values, re-stringify (wrong order silently corrupts structure while still exiting 0). Fenced blocks are always valid JSON or absent — an absent section emits a plain line, never a fenced `json` wrapper around placeholder text. File-writing flags validate the target before any tmp creation, refuse `.`/empty/directory/symlinked-parent targets through realpath containment, and echo basenames only. A flag accepted by one verb exits 2 on every other verb — never a silent no-op that still performs the action.
 
 **Verb dispatch and landed-state contracts:** every `COMMANDS` entry needs a dispatch test that reaches its own handler with its claimed output shape; a documented verb that falls through to a sibling is a high-severity defect. When a milestone lands, sweep its "pending"/"not yet supported" claims out of docs, help text and refusal strings in the same change. Refusal tests assert the contract marker plus a positive control — a bare exit-code assertion stays green under broken routing.
-
-**Process ownership:** a listener on a forked child still belongs to the recorded launcher — prove descent (ppid chain + `lstart` match, bounded hops, cycle-safe) before calling a port foreign or a pid stale; an unprovable claim stays a legacy exact-match, never an ownership verdict. Never kill a holder on an UNVERIFIED claim (seen: mvn/node-style `sh -c '… & wait'` flagged `foreign-port`).
 
 **Identity before compare:** compare build/digest identity (sidecar vs recorded vs live) before concluding staleness; shorts on the wire, full digests never in output.
 
