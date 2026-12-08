@@ -68,10 +68,10 @@ English human lines; stable English `--json` keys (old keys never change, new ke
 
 | command | envelope |
 |---|---|
-| `sessions --json` | `{sessions[], window, coverage}` (`coverage`: `{firstTimestamp, lastTimestamp, pruned}` or null) |
+| `sessions --json` | `{sessions[], window, coverage, warnings}` (`coverage`: `{firstTimestamp, lastTimestamp, pruned}` or null) |
 | `show --json` | `{session, warnings, groups, tree?, window}` |
 | `meta --json` | `{meta, warning}` |
-| `reads --json` | `{session, reads, window}` |
+| `reads --json` | `{session, reads, window, warnings}` |
 | `doctor --json` | `{checks[] ({name, ok, detail}), identity: {installed {sha8, dirty, time, binary8}\|null}}` |
 | `repeats --json` | `{window, dir, totals{records,groups}, groups[]}` (`command` masked, `workdirs`, `primaryWorkdir`, `count`, `durationMs`, `untimed`, `failures`, `errors`, `firstSeen`, `lastSeen`, `sessionCount`) |
 | `retries --json` | `{window, dir, totals{records,groups}, groups[]}` (same block + `successes`, `transitions`, `firstFailureAt`, `firstSuccessAfterAt`) |
