@@ -112,7 +112,8 @@ export const buildTree = (parentID: string, recordsBy: Map<string, EnrichedRecor
 }
 
 /** ID-only view of the tree for --json output (stable English keys). */
-export const treeIds = (node: TreeNode): { sessionID: string; children: ReturnType<typeof treeIds> } => ({
+export type TreeIds = { sessionID: string; children: TreeIds[] }
+export const treeIds = (node: TreeNode): TreeIds => ({
   sessionID: node.sessionID,
   children: node.children.map(treeIds),
 })

@@ -53,13 +53,14 @@ import {
 import { buildTree, formatTree, loadTreeRecords, treeIds } from "./tree"
 import { analyzeSessionDetailed, formatContext, parseLevels, toContextJson } from "./context"
 import { buildCompare, formatCompare } from "./compare"
+import { formatStats, statsOf, toStatsJson } from "./stats"
 
-export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "digest", "context", "compare", "version"] as const
+export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "digest", "context", "compare", "stats", "version"] as const
 export type Command = (typeof COMMANDS)[number]
 
 /** The `--since` readers (single source for help + the fail-loud cross-verb
  * guard below; the help-coverage test derives from this). */
-export const SINCE_READERS = ["sessions", "show", "reads", "last", "repeats", "retries", "digest"] as const
+export const SINCE_READERS = ["sessions", "show", "reads", "last", "repeats", "retries", "digest", "stats"] as const
 const ALIASES: Record<string, Command> = { list: "sessions" }
 
 const VALUE_FLAGS = new Set(["--db", "--log", "--since", "--dir", "--kind", "--tool", "--show", "--bytes", "--baseline", "-n", "--levels"])
@@ -98,11 +99,12 @@ export const helpText = (): string =>
     "                                context growth by request: compaction before/after, level crossings, cache bands (DB only)",
     "  compare <sessionA> <sessionB> [--levels 50k,200k] [--json]",
     "                                two-session delta (b - a), aligned by level crossings (DB only)",
+    "  stats [--since 1d] [--json]         DB-only day/model/agent totals: requests, prompt/cache tokens, hit rate, cost, output (no session argument)",
     "  version [--json]  installed build identity: version + sidecar sha/time (read-only)",
     "",
     "general: --db <path> --log <path> --json --help --version",
     `  --since  window: ${SINCE_TOKENS} (${SINCE_READERS.join("/")})`,
-    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/version",
+    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/stats/version",
     "exit: 0 ok, 1 structural error, 2 usage error",
     "",
     "example: ow show <session> --tree --since 1d",
@@ -185,6 +187,13 @@ export const VERB_HELP: Record<string, string[]> = {
     "flags: --db <path>, --levels 50k,200k, --json",
     "exits: 0 ok, 1 unknown session (names the side), 2 usage",
     "example: ow compare <sessionA> <sessionB>",
+  ],
+  stats: [
+    "DB only: one scan of assistant messages grouped by day (UTC) with per-model and per-agent buckets inside each day row",
+    "flags: --since 30m|3h|1d|1w (window on message time_created), --db <path>, --json",
+    "requests counts every assistant row in the window; token sums cover tokened rows only; model/agent are per-request from message data",
+    "exits: 0 ok, 1 unreadable store, 2 usage",
+    "example: ow stats --since 7d --json",
   ],
   version: [
     "flags: --json",
@@ -547,11 +556,14 @@ export const run = async (argv: string[]): Promise<number> => {
       return 1
     }
     if (parsed.invalid > 0) warn(`warn: ${unrenderableWarning(parsed.invalid)}`)
-    const result = command === "repeats" ? repeats(parsed.rows, limit) : retries(parsed.rows, limit)
-    if (json) {
-      console.log(JSON.stringify(toGroupsJson(result, window, dir ?? null)))
+    if (command === "repeats") {
+      const result = repeats(parsed.rows, limit)
+      if (json) console.log(JSON.stringify(toGroupsJson(result, window, dir ?? null)))
+      else console.log(formatRepeats(result, window, logPath))
     } else {
-      console.log(command === "repeats" ? formatRepeats(result, window, logPath) : formatRetries(result, window, logPath))
+      const result = retries(parsed.rows, limit)
+      if (json) console.log(JSON.stringify(toGroupsJson(result, window, dir ?? null)))
+      else console.log(formatRetries(result, window, logPath))
     }
     return 0
   }
@@ -651,6 +663,34 @@ export const run = async (argv: string[]): Promise<number> => {
     for (const w of analysis.warnings) warn(`warn: ${w}`)
     if (json) console.log(JSON.stringify(toContextJson(analysis, new Date().toISOString())))
     else console.log(formatContext(analysis))
+    return 0
+  }
+
+  // stats: DB only (no shell log, no session argument): day/model/agent
+  // aggregates over assistant messages in an optional --since window.
+  if (command === "stats") {
+    for (const key of Object.keys(flags)) {
+      if (!["--since", "--db", "--json"].includes(key)) {
+        console.error(`ow: ${maskText(key)} cannot be used with stats`)
+        return 2
+      }
+    }
+    if (positional !== undefined) {
+      console.error("ow: stats takes no <session> argument (usage: ow stats [--since <window>] [--json])")
+      return 2
+    }
+    const sinceRaw = flag(flags, "--since")
+    const sinceMs = parseSince(sinceRaw)
+    const now = Date.now()
+    const window = sinceWindow(sinceRaw, sinceMs, now)
+    if (window !== null) warn(windowNotice(window))
+    const result = statsOf({ dbPath, sinceMs, now })
+    if (result.ok === false) {
+      console.error(`ow: stats unreadable: ${maskText(result.reason ?? "unknown error")} (store: ${maskText(dbPath)})`)
+      return 1
+    }
+    if (json) console.log(JSON.stringify(toStatsJson(result, window)))
+    else console.log(formatStats(result, window))
     return 0
   }
 

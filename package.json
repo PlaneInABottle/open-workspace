@@ -11,8 +11,14 @@
     "build-skill-packs": "node scripts/build-skill-packs.mjs",
     "ow:build": "scripts/build-ow.sh",
     "ow:test": "bun test cli/ test/",
+    "ow:typecheck": "tsc --noEmit",
     "ow:skill-install": "scripts/install-ow-skill.sh",
     "ow:fresh": "scripts/check-ow-fresh.sh",
     "ow:parity": "scripts/check-ow-parity.sh"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   }
 }

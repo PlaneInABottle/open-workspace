@@ -17,6 +17,11 @@ export type NormalizedMetrics = {
 export type CompareSide = {
   sessionID: string
   meta: SessionMeta | null
+  /** False when this side's provider reports no cache-write tokens. */
+  cacheWriteReported: boolean
+  /** Character length of this side's first user message (null when none);
+   * sameTaskHint requires both sides at least 80 chars. */
+  firstUserLength: number | null
   totals: SessionAnalysis["totals"]
   active: SessionAnalysis["active"]
   compactions: number
@@ -63,6 +68,8 @@ const normalizedOf = (analysis: SessionAnalysis, meta: SessionMeta | null): Norm
 const sideOf = (analysis: SessionAnalysis, meta: SessionMeta | null): CompareSide => ({
   sessionID: analysis.sessionID,
   meta,
+  cacheWriteReported: analysis.totals.cacheWriteReported,
+  firstUserLength: analysis.firstUserLength,
   totals: analysis.totals,
   active: analysis.active,
   compactions: analysis.compactions.length,
@@ -77,6 +84,12 @@ const diff = (b: number | null | undefined, a: number | null | undefined): numbe
 export const buildCompare = (a: SessionAnalysis, b: SessionAnalysis, aMeta: SessionMeta | null, bMeta: SessionMeta | null): ComparePayload => {
   const sideA = sideOf(a, aMeta)
   const sideB = sideOf(b, bMeta)
+  const identicalFirst = a.firstUserSha256 !== null && a.firstUserSha256 === b.firstUserSha256
+  const longEnough = (a.firstUserLength ?? 0) >= 80 && (b.firstUserLength ?? 0) >= 80
+  const compareNotes: string[] = []
+  if (identicalFirst && longEnough) compareNotes.push("identical first prompt (both at least 80 chars); sameTaskHint is a hint, not proof of identical task")
+  else if (identicalFirst) compareNotes.push("identical first prompt but shorter than 80 chars on at least one side (see firstUserLength); sameTaskHint stays false - too short to distinguish tasks")
+  if (sideA.cacheWriteReported !== sideB.cacheWriteReported) compareNotes.push("cacheWriteReported differs between sides: cache hit rates saturate differently when one provider does not report writes; compare hit rates with care")
   const levelDelta = sideA.crossings.map((c) => ({
     threshold: c.threshold,
     aRequestsToReach: c.requestsToReach,
@@ -102,8 +115,8 @@ export const buildCompare = (a: SessionAnalysis, b: SessionAnalysis, aMeta: Sess
       },
     },
     levelDelta,
-    sameTaskHint: a.firstUserSha256 !== null && a.firstUserSha256 === b.firstUserSha256,
-    notes: a.firstUserSha256 !== null && a.firstUserSha256 === b.firstUserSha256 ? ["identical first prompt; sameTaskHint is a hint, not proof of identical task"] : [],
+    sameTaskHint: identicalFirst && longEnough,
+    notes: compareNotes,
   }
 }
 
@@ -138,6 +151,7 @@ export const formatCompare = (payload: ComparePayload): string => {
   }
   lines.push(topLine("top tool A", a))
   lines.push(topLine("top tool B", b))
+  if (a.cacheWriteReported !== b.cacheWriteReported) lines.push("warn: cache-write reporting differs (A " + (a.cacheWriteReported ? "reported" : "unreported") + ", B " + (b.cacheWriteReported ? "reported" : "unreported") + ") - hit rates are not directly comparable")
   if (payload.sameTaskHint) lines.push("same task hint: identical first prompt (not proof of identical task)")
   return lines.join("\n")
 }

@@ -2,8 +2,13 @@
 
 `ow` is the shell-observer command line: session analysis
 (`sessions/show/meta/reads/last/doctor`), shell-log aggregates
-(`repeats/retries/digest`), DB-only context growth and two-session
-comparison (`context`/`compare`) plus build identity (`version`).
+(`repeats/retries/digest`), DB-only context growth, two-session
+comparison and day/model/agent aggregates (`context`/`compare`/`stats`)
+plus build identity (`version`).
+
+Schema policy: if an existing field's meaning changes, the owning schema
+(`DIGEST_SCHEMA`, context/stats envelopes) is bumped; additive fields
+need no bump.
 Read-only, non-interactive; it supervises nothing — compose owns
 runtime now. The observer hooks that feed it live in the opencode plugin directory
 (`~/.config/opencode/opencode-plugins/shell-observer/` — `index.ts` +
@@ -18,13 +23,17 @@ live under `plugins/` (`pnpm build-skill-packs`).
 
 `cli/` runs **only** under bun. Sources use `bun:sqlite`,
 `Bun.spawn`, `Bun.file`/`Bun.serve`, and `bun:test` irreducibly — no
-node port (no dual-runtime abstraction by design). There is no typecheck
-gate for `cli/`; `bun test cli/ test/` is the gate.
+node port (no dual-runtime abstraction by design). `bun test cli/ test/`
+is the behavioural gate. `pnpm ow:typecheck` (`tsc --noEmit` over the
+non-test `cli/*.ts` via `tsconfig.json`; typescript/@types/node/@types/bun
+are devDependencies) is a separate minimal gate and is deliberately NOT
+chained into `pnpm ow:test`.
 
 ```sh
 bun test cli/ test/     # CLI suites (unit + contract) + skill-pack suites
 pnpm ow:build            # compile cli/cli.ts → cli/ow (+ cli/ow.build.json sidecar)
 pnpm ow:test             # same as bun test cli/ test/
+pnpm ow:typecheck        # tsc --noEmit over non-test cli/*.ts (separate gate, not in ow:test)
 pnpm ow:fresh            # fresh/stale check for the built binary
 pnpm ow:skill-install    # copy skills/ow/SKILL.md → ~/.agents/skills/ow/SKILL.md (--check: report stale)
 pnpm ow:parity           # scripts/check-ow-parity.sh [<old> <new>] (migration gate; default: pinned baseline vs cli/ow)
@@ -111,6 +120,8 @@ The sidecar record carries `messageID` (null for old rows), which keys into Open
 ./ow context <sessionID> [--levels 50k,200k] [--series]
 # two-session delta (b - a), aligned by level crossings (DB only)
 ./ow compare <sessionA> <sessionB>
+# day/model/agent totals over assistant messages (DB only, --since window)
+./ow stats [--since 7d] [--json]
 ./ow reads <sessionID> [--since 1d]
 # machine output (stable English keys) for show/meta/sessions/reads
 ./ow show <sessionID> --json
@@ -221,7 +232,11 @@ the masked `command` beside the same fields in the key order above. Exits:
 `ow meta` also reports per-request context aggregates over the assistants
 that carry tokens (`avgContextTokens`, `maxContextTokens`, `cacheHitRate` =
 cacheRead / (input+cacheRead+cacheWrite), summed; 4-decimal in JSON, `null`
-when no tokened assistant exists). Human output adds `cache: hit <x>%` and
+when no tokened assistant exists). `meta.cacheWriteReported` is false when
+no cache-write tokens were reported (the hit line then carries
+`(write unreported)`), and `meta.fanOut` carries direct subagent children
+plus ancestor depth from a bounded (32) `session_v2` parent walk.
+Human output adds `cache: hit <x>%` and
 `context: avg <n> tok, max <n> tok` lines only when the values are non-null.
 Assistants without a token input are excluded, never counted as 0.
 
@@ -232,17 +247,48 @@ how the prompt context grew request by request. Per-request prompt tokens
 are `input + cache.read + cache.write` (Q1); assistants without a token
 input are excluded from every request count and level, never counted as 0.
 The `--json` envelope (schema 1) is `{schema, sessionID, generatedAt, agent,
-models[], parentId, forkSessionId, reasoningNative{bytes,chars,parts},
+models[], parentId, forkSessionId, reasoningNativeSession{bytes,chars,parts},
+reasoningNativeActive{bytes,chars,parts}, reasoningNative{bytes,chars,parts} (legacy alias of the session scope),
+fixedPrefix{entries[{key,chars,bytes,tokensEst}],totalChars,totalBytes,totalTokensEst,changedMidSession},
+todos{writes,openAtEnd,maxPendingAgeMs}, fanOut{children,depth},
 syntheticPrefixes[{hash,count,bytes}],
 totals{assistantRequests,promptTokens,outputTokens,reasoningTokens,
-cacheRead,cacheWrite,cost,cacheHitRate}, active{fromSeq,levelTokens,
+cacheRead,cacheWrite,cost,cacheHitRate,cacheWriteReported,reasoningPartsScanned,reasoningEmptyTextParts,
+latency{requests,ttftMsMed,ttftMsP90,streamMsMed,totalMsMed},
+toolOverflow{parts,truncatedParts,capHits,outputPaths}}, active{fromSeq,levelTokens,
 composition[]}, compactions[], crossings[], bands[], series?, notes[],
 warnings[]}`. `parentId`/`forkSessionId` are the session_v2 graph links
 (null when absent). `agent` is the last assistant message's agent only, not
 per-request attribution. `series` (one point per tokened request, with
 per-request `cost` and `cacheWrite`) is emitted only with the opt-in
 `--series` flag; no cache-write cost share is reported because the store
-carries no per-request cost breakdown by cache class.
+carries no per-request cost breakdown by cache class. Field definitions:
+
+- `reasoningNativeSession` / `reasoningNativeActive`: encoded reasoning blobs on
+  text-empty reasoning parts — session-wide vs active-window-only (the
+  activeFrom is resolved before the part scan). `totals.reasoningPartsScanned`
+  and `reasoningEmptyTextParts` say how many reasoning parts were scanned and
+  how many were text-empty; scanned=0 reads unmeasurable in notes, never
+  measured-empty. Human warning shows the ACTIVE count first.
+- `fixedPrefix`: per-key lengths from `instruction_state` current values joined
+  to `instruction_blob` (keys come from the state row, never hardcoded; text
+  never emitted); `changedMidSession` is true when initial != current.
+  A missing instruction table degrades to a warning plus empty entries.
+- `totals.latency`: TTFT = firstToken-created, stream =
+  (streamed ?? completed)-firstToken, total = completed-created, per
+  assistant `$.time.*`; medians (and TTFT p90, nearest-rank) over messages
+  carrying the fields, missing/negative samples excluded per metric.
+- `totals.cacheWriteReported`: false when no assistant reports cache-write
+  tokens (provider does not report writes).
+- `totals.toolOverflow`: session_part tool parts with
+  `state.metadata.truncated` true, output-text bytes > 51200, and an
+  `outputPath` present (counts only; paths are never emitted).
+- `todos`: todowrite snapshot writes, open items in the last snapshot, and
+  `maxPendingAgeMs` — approximate by construction: identity is the exact
+  content string hashed internally (never emitted), age spans first-to-last
+  open appearance by part time, so reworded content resets the clock.
+- `fanOut`: direct `session_v2` children plus ancestor depth (parent walk
+  bounded at 32; null when exceeded, cyclic, or unavailable).
 
 - `compactions[]`: one entry per compaction message with `seq`, `at`,
   `reason`, `keepSeq` (the seq of `metadata.keepID`), `summaryBytes`, a
@@ -278,14 +324,21 @@ the sqlite `length()` character count of the same text (they differ outside
 ASCII): message text/summary, part `$.text` for text/reasoning, and for
 tools the byte/char lengths of `state.output` plus the summed
 `state.content` texts. Encoded reasoning is reported separately:
-`reasoningNative{bytes,chars,parts}` sums `$.native` blobs on reasoning
-parts whose `$.text` is empty and is excluded from composition totals and
-shares (the notes say so, and human output warns when it is non-zero), so
-the reasoning share understates encoded reasoning. `syntheticPrefixes[]`
+`reasoningNativeSession`/`reasoningNativeActive` sum `$.native` blobs
+(`reasoningEncryptedContent`, `reasoningField`, `reasoningOpaque`) on
+reasoning parts whose `$.text` is empty (a text-filled reasoning part never
+falls into native) and are excluded from composition totals and shares
+(the notes say so, and human output warns when the session scope is
+non-zero), so the reasoning share understates encoded reasoning.
+`syntheticPrefixes[]`
 groups synthetic messages by sha256(first 80 chars)[:8] with count and
 total bytes (top 10): a template-repetition proxy only, never claimed to be
 skill identity, and synthetic message text is never emitted in any form —
-only the hash prefix leaves the process. Parts
+only the hash prefix leaves the process. The hash is 32-bit (8 hex), the
+slice is UTF-16 code-unit based, and it is unsalted: for predictable
+templates anyone can verify membership by guessing the template, so treat
+buckets as template fingerprints, not anonymised text (the envelope notes
+carry the same threat note). Parts
 are pulled once per session joined to their message seq (the part table has
 no seq column); assistants with no stored parts fall back to their inline
 message content. A missing/empty `session_part` degrades to a `warnings`
@@ -306,34 +359,63 @@ avgContextTokens,assistantRequests,compactions}, levelDelta[]}`. Deltas are
 b − a; a null side makes the delta null (never a fabricated 0).
 `levelDelta[]` aligns the sides by threshold: requests-to-reach per side.
 `topToolOutput[]` is the top-10 tool byte totals (`tool`, `bytes`, `runs`)
-from the parts. Each side also carries `normalized` derived rates
+from the parts. Each side also carries `cacheWriteReported` (per-side;
+when the sides differ, human output warns once and the notes record that
+hit rates saturate differently across providers) and `firstUserLength`
+(per-side character length of the first user message). Each side also
+carries `normalized` derived rates
 (`costPerRequest`, `promptTokensPerRequest`, `reasoningShare` =
 reasoning/promptTokens, `outputPerPrompt`, `cacheWritePerRequest` =
 cacheWrite tokens per request), and `delta.normalized` carries
-their b − a (null when a side is null). `sameTaskHint` is true when both
-sessions' first user message texts hash (sha256) identically, with a
-`notes[]` entry saying so; it is a hint, not proof of identical task.
+their b − a (null when a side is null). `sameTaskHint` is true only when
+both sessions' first user message texts hash (sha256) identically AND
+both `firstUserLength` values are at least 80 chars (below that a match
+cannot distinguish tasks; the notes say so with the lengths on each side);
+it is a hint, not proof of identical task.
 An unknown session exits 1 naming the side (`session a` / `session b`),
 an unreadable DB exits 1 naming the side and the reason; a missing
 second session is a usage error (2).
 
+## Stats (DB only)
+
+`ow stats [--since <window>] [--json]` aggregates assistant messages by day
+(UTC, from `session_message.time_created`) in one scan: per day `requests`,
+`promptTokens`, `cacheRead`, `cacheWrite`, `cacheHitRate`, `cost`,
+`outputTokens`, with per-model and per-agent buckets of the same shape
+inside each day row (single level, no cartesian day×model×agent cube).
+Model/agent are per-request from the message data (`$.model.id`, `$.agent`),
+so a mid-session model switch attributes correctly; rows without a
+model/agent contribute to the day totals only. `requests` counts every
+assistant row in the window; token sums cover tokened rows only
+(`$.tokens.input` present). `--json` emits
+`{schema: 1, window, rows: [{date, ...bucket, byModel{}, byAgent{}}], totals}`;
+human output is one compact line per date plus a total line. Exits: 0 ok,
+1 unreadable store, 2 usage (a session positional, `--log`). A `--since`
+window announces itself like every other reader.
+
 ## Size stats on shell records (legacy = null, never 0)
 
 Current observer records carry `outputBytes` — the UTF-8 byte length of
-the raw output TEXT on both shell and tool-call records (the same
-extraction: `result.output`, else `content[].text` joined), never the
-JSON wrapper bytes — plus `outputChars` (that text's character length),
-`tokensEst` (Math.round(outputBytes/4) — an estimate shown with `~`,
-never a measured token count; it is deliberately not calibrated against
-DB prompt deltas, because a tool output's tokens surface only inside the
-next prompt's unattributed input delta, so no honest per-tool join
-exists) and `inputBytes`. `truncated` has one definition: raw text bytes
-larger than the stored representation's bytes (excerpt for shell, the
-500-char-clipped `result` for tool-call), and it is omitted when no
-stored representation exists (excerpts disabled/excluded, or a tool-call
-result with no text at all, which also omits the other stats). Stats are
-measured before clipping and shell stats are written even when excerpts
-are disabled. Readers treat an absent field as `null` per record, never
+the raw output TEXT on both shell and tool-call records (one extraction:
+error message, else `result.output`, else `content[].text` joined),
+never the JSON wrapper bytes — plus `outputChars` (that text's character
+length), `tokensEst` (Math.round(outputBytes/4)) and `inputBytes`.
+Stats bind to the raw-text extraction alone (an error tool-call with no
+result is still sized from its error message); with no raw text the
+stats fields are omitted, never a fabricated sized-0 (shell included).
+`tokensEst` is an estimate shown with `~`, never a measured token
+count, and it is deliberately not calibrated against DB prompt deltas:
+a per-record honest join does not exist (a tool output's tokens surface
+only inside the next prompt's unattributed input delta); a
+strictly-filtered aggregate residual join (Δprompt − previous
+outputTokens remainder) is possible in principle and is deferred.
+`truncated` is decided per stored representation: shell compares raw
+bytes to the excerpt bytes; tool-call compares TEXT char lengths (raw
+text vs the text retained in the 500-char JSON clip, so the JSON wrapper
+chars do not hide a truncation window). It is omitted when no stored
+representation of the text exists (excerpts disabled/excluded; a
+tool-call error message, which is not stored). Stats are measured before
+clipping and shell stats are written even when excerpts are disabled. Readers treat an absent field as `null` per record, never
 0; aggregates sum only sized records, so a group/digest with no sized
 records reports 0 with `sizedRuns: 0`, no size suffix and an empty
 `topOutput`. `repeats`/`retries` groups carry `outputBytes`,
@@ -346,9 +428,14 @@ the human suffix is ` · ~<tok> tok (<size>)` (repeats) / ` · ~<tok> tok`
 `outputBytes`, `outputChars`, `inputBytes`, `tokensEst`, `sizedRecords`,
 `truncatedRecords` and root `topOutput[]` (outputBytes desc, cap 10),
 `byModel[]` (per log-carried model; empty when no record carries one) and
-`coverage{firstTimestamp,lastTimestamp,droppedRecords,sizedCoverage}`
+`coverage{firstTimestamp,lastTimestamp,droppedRecords,sizedCoverage,modelKnownRecords,truncatedKnownRecords}`
 (droppedRecords is the ring's running truncated-marker total,
-sizedCoverage the fraction of rows carrying outputBytes); `DIGEST_SCHEMA`
+sizedCoverage the fraction of rows carrying outputBytes;
+modelKnownRecords / truncatedKnownRecords count, within sized records,
+those carrying a model / a truncated flag — human output prints one
+`coverage: sized X/Y · truncated-known A/B · model-known C/D · dropped <n>`
+line (n/a for a zero denominator) and `models:`/`agents:` headers carry
+their known fractions); `DIGEST_SCHEMA`
 stays 1, so an old baseline simply lacks the new fields and its delta
 reads absent.
 
@@ -391,7 +478,9 @@ with `ow repeats` for the same window. It reports only measured facts:
 `primaryWorkdir`.
 
 Human output: one block with the window, record/group totals, recorded time,
-failures/errors, retries, the sleep line, the sized-output line (only when
+failures/errors, retries, the sleep line, one coverage line
+(`coverage: sized X/Y · truncated-known A/B · model-known C/D · dropped <n>`),
+the sized-output line (only when
 sized records exist), the per-agent and per-model blocks (only when
 agent/model-tagged records exist), and the top list in the `repeats` line
 format. The root `byAgent[]` (per agent: `records`, `failures`,
@@ -422,7 +511,11 @@ precedence order: `observer-state.json` beside the log (schema 1, written by
 the plugin at start), else the head `truncated` marker's `cap`, else the
 built-in defaults — the `ring` line names which source was used
 (`cap 100MB/50k from sidecar observer-state.json`) plus the observer pid/start
-time, and the marker's `dropped` count when present. A newest record older
+time, and the marker's `dropped` count when present. When the sidecar's
+cumulative `pendingEvictions` counter (seeded at plugin startup from the
+prior sidecar, so it survives restarts) is above zero, doctor adds an
+informational `pendingEvictions` line naming the count; at zero there is
+no such line. A newest record older
 than 24 h fails the `hook` line (`stale: newest record … ; hook not flowing`)
 with exit 1: a silent hook is not a healthy one. Extra facts stay in `detail`
 strings, so the `doctor --json` `{checks, identity}` shape is unchanged. The `ring` line also states what the store can and
@@ -457,4 +550,5 @@ From the product repo root:
 
 ```sh
 bun test cli/ test/
+pnpm ow:typecheck   # separate minimal gate (tsc --noEmit, non-test cli/*.ts); not chained into ow:test
 ```

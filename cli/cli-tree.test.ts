@@ -27,7 +27,7 @@ describe("cli routing", () => {
     }
     expect(text).toContain("0 ok, 1 structural error, 2 usage error")
     expect(text).toContain("30m|3h|1d|1w")
-    expect(text).toContain("doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/version")
+    expect(text).toContain("doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/stats/version")
     for (const dropped of ["\n  up ", "\n  restart ", "\n  down ", "reconcile", "\n  ps ", "\n  logs ", "init", "render", "where", "ow.yaml"]) {
       expect(text).not.toContain(dropped)
     }
@@ -101,12 +101,12 @@ describe("--since readers guard + window envelope", () => {
         io.restore()
       }
       expect(`${argv.join(" ")} → ${code}`).toBe(`${argv.join(" ")} → 2`)
-      expect(io.err.join("\n")).toContain("ow: --since can only be used with sessions, show, reads, last, repeats, retries, digest")
+      expect(io.err.join("\n")).toContain("ow: --since can only be used with sessions, show, reads, last, repeats, retries, digest, stats")
     }
   })
 
-  test("the guard + help derive from SINCE_READERS (seven readers, shared tokens)", () => {
-    expect([...SINCE_READERS]).toEqual(["sessions", "show", "reads", "last", "repeats", "retries", "digest"])
+  test("the guard + help derive from SINCE_READERS (eight readers, shared tokens)", () => {
+    expect([...SINCE_READERS]).toEqual(["sessions", "show", "reads", "last", "repeats", "retries", "digest", "stats"])
     expect(helpText()).toContain(`window: 30m|3h|1d|1w (${SINCE_READERS.join("/")})`)
   })
 

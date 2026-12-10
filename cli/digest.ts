@@ -1,7 +1,9 @@
 /** `ow digest`: one measured window summary plus an optional baseline delta.
  * Pure aggregation over the shared reader (`parseShellLog` in repeats.ts), so
  * the numbers can never drift from `repeats`/`retries`. Every value here is
- * measured; a field the baseline does not carry reads "absent", never 0. */
+ * measured; a field the baseline does not carry reads "absent", never 0.
+ * Schema policy: if an existing field's meaning changes, DIGEST_SCHEMA is
+ * bumped; additive fields need no bump. */
 
 import { readFile } from "node:fs/promises"
 
@@ -98,7 +100,14 @@ export type DigestCoverage = {
   lastTimestamp: string | null
   droppedRecords: number
   sizedCoverage: number | null
+  /** Sized records carrying a model (contribute to byModel sized sums). */
+  modelKnownRecords: number
+  /** Sized records carrying a truncated flag (known true/false). */
+  truncatedKnownRecords: number
 }
+
+/** Keys of T whose values are numbers (for baseline-delta arithmetic). */
+export type NumericKey<T> = { [K in keyof T]: T[K] extends number ? K : never }[keyof T]
 
 export type Digest = { metrics: DigestMetrics; top: DigestTopEntry[]; topOutput: DigestTopOutputEntry[]; byAgent: DigestByAgent[]; byModel: DigestByModel[]; coverage: DigestCoverage }
 
@@ -237,6 +246,8 @@ export const digestOf = (rows: ShellRow[], topLimit = DIGEST_TOP_LIMIT, extra: {
       lastTimestamp: (() => { let m = Number.NEGATIVE_INFINITY; for (const r of rows) if (Number.isFinite(r.at)) m = Math.max(m, r.at); return m === Number.NEGATIVE_INFINITY ? null : new Date(m).toISOString() })(),
       droppedRecords: extra.droppedRecords ?? 0,
       sizedCoverage: rows.length > 0 ? Number((sizedRecords / rows.length).toFixed(4)) : null,
+      modelKnownRecords: rows.reduce((sum, row) => sum + (row.outputBytes != null && row.model !== null ? 1 : 0), 0),
+      truncatedKnownRecords: rows.reduce((sum, row) => sum + (row.outputBytes != null && row.truncated !== null ? 1 : 0), 0),
     },
   }
 }
@@ -341,7 +352,7 @@ export const digestDelta = (current: Digest, baseline: Record<string, unknown>):
       const baseList = Array.isArray(baseline.byAgent) ? baseline.byAgent.map((e) => asRecord(e)).filter((e): e is Record<string, unknown> => e !== null) : []
       return current.byAgent.map((entry) => {
         const match = baseList.find((c) => c.agent === entry.agent)
-        const d = (key: keyof DigestByAgent): number | null => { const v = match ? numAt(match[key]) : null; return v === null ? null : entry[key] - v }
+        const d = (key: NumericKey<DigestByAgent>): number | null => { const v = match ? numAt(match[key]) : null; return v === null ? null : entry[key] - v }
         return { agent: entry.agent, records: d("records"), failures: d("failures"), sizedRecords: d("sizedRecords"), outputBytes: d("outputBytes"), outputChars: d("outputChars"), inputBytes: d("inputBytes"), tokensEst: d("tokensEst"), totalDurationMs: d("totalDurationMs") }
       })
     })(),
@@ -349,7 +360,7 @@ export const digestDelta = (current: Digest, baseline: Record<string, unknown>):
       const baseList = Array.isArray(baseline.byModel) ? baseline.byModel.map((e) => asRecord(e)).filter((e): e is Record<string, unknown> => e !== null) : []
       return current.byModel.map((entry) => {
         const match = baseList.find((c) => c.model === entry.model)
-        const d = (key: keyof DigestByModel): number | null => { const v = match ? numAt(match[key]) : null; return v === null ? null : entry[key] - v }
+        const d = (key: NumericKey<DigestByModel>): number | null => { const v = match ? numAt(match[key]) : null; return v === null ? null : entry[key] - v }
         return { model: entry.model, records: d("records"), failures: d("failures"), sizedRecords: d("sizedRecords"), outputBytes: d("outputBytes"), outputChars: d("outputChars"), inputBytes: d("inputBytes"), tokensEst: d("tokensEst"), totalDurationMs: d("totalDurationMs") }
       })
     })(),
@@ -369,18 +380,24 @@ export const formatDigest = (digest: Digest, window: SinceWindow | null, store: 
     `retries: ${m.retries} groups, ${m.retryTransitions} transitions`,
     `sleep: ${formatDuration(m.sleepMs)} in ${m.sleepRecords} records (${percent(m.sleepShare)} of recorded time)`,
   ]
+  const cov = digest.coverage
+  const sizedText = m.records > 0 ? `${m.sizedRecords}/${m.records}` : "n/a"
+  const truncatedKnownText = m.sizedRecords > 0 ? `${cov.truncatedKnownRecords}/${m.sizedRecords}` : "n/a"
+  const modelKnownText = m.records > 0 ? `${cov.modelKnownRecords}/${m.records}` : "n/a"
+  lines.push(`coverage: sized ${sizedText} · truncated-known ${truncatedKnownText} · model-known ${modelKnownText} · dropped ${cov.droppedRecords}`)
   if (m.sizedRecords > 0) {
     lines.push(`output: ~${m.tokensEst} tok (${formatByteSize(m.outputBytes)}) across ${m.sizedRecords} sized records (${m.truncatedRecords} truncated)`)
   }
   if (digest.byAgent.length > 0) {
-    lines.push("agents:")
+    const agentKnown = digest.byAgent.reduce((sum, entry) => sum + entry.records, 0)
+    lines.push(`agents: (agent-known ${m.records > 0 ? `${agentKnown}/${m.records}` : "n/a"})`)
     for (const entry of digest.byAgent) {
       const size = entry.sizedRecords > 0 ? ` · ~${entry.tokensEst} tok (${formatByteSize(entry.outputBytes)})` : ""
       lines.push(`  ${entry.agent}: ${entry.records} records, fail ${entry.failures}, ${entry.totalDurationMs > 0 ? formatDuration(entry.totalDurationMs) : "untimed"}${size}`)
     }
   }
   if (digest.byModel.length > 0) {
-    lines.push("models:")
+    lines.push(`models: (model-known ${modelKnownText})`)
     for (const entry of digest.byModel) {
       const size = entry.sizedRecords > 0 ? ` · ~${entry.tokensEst} tok (${formatByteSize(entry.outputBytes)})` : ""
       lines.push(`  ${entry.model}: ${entry.records} records, fail ${entry.failures}, ${entry.totalDurationMs > 0 ? formatDuration(entry.totalDurationMs) : "untimed"}${size}`)

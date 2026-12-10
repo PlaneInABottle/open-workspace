@@ -78,6 +78,41 @@ export type SeriesPoint = {
 
 export type ToolOutputTotal = { tool: string; bytes: number; runs: number }
 
+/** Per-request latency medians (ms) over assistant messages carrying the
+ * time fields; a metric is null when no message carried it. */
+export type LatencySummary = {
+  requests: number
+  ttftMsMed: number | null
+  ttftMsP90: number | null
+  streamMsMed: number | null
+  totalMsMed: number | null
+}
+
+/** Tool-part overflow facts from the session_part scan: metadata.truncated
+ * count, parts whose output text exceeded the 51200-byte cap, and parts
+ * carrying a spill outputPath. */
+export type ToolOverflow = { parts: number; truncatedParts: number; capHits: number; outputPaths: number }
+
+/** Fixed instruction prefix from instruction_state/blob: per-key char/byte
+ * lengths of the CURRENT values (text never emitted), plus whether any
+ * value changed between initial and current mid-session. */
+export type FixedPrefix = {
+  entries: { key: string; chars: number; bytes: number; tokensEst: number }[]
+  totalChars: number
+  totalBytes: number
+  totalTokensEst: number
+  changedMidSession: boolean
+}
+
+/** Todo churn from todowrite parts: snapshot writes, open items in the last
+ * snapshot, and the approximate max pending age (see notes). */
+export type TodoSummary = { writes: number; openAtEnd: number; maxPendingAgeMs: number | null }
+
+/** Session fan-out: direct subagent children, plus ancestor depth walked
+ * up the parent chain (bounded; null when the chain exceeds the bound,
+ * cycles, or session_v2 is unavailable). */
+export type FanOut = { children: number; depth: number | null }
+
 export type SessionAnalysis = {
   sessionID: string
   agent: string | null
@@ -91,6 +126,15 @@ export type SessionAnalysis = {
     cacheWrite: number
     cost: number | null
     cacheHitRate: number | null
+    /** False when no assistant reported cache-write tokens (provider does
+     * not report writes; the hit rate then has no write side). */
+    cacheWriteReported: boolean
+    /** Reasoning parts scanned across session_part + inline fallback. */
+    reasoningPartsScanned: number
+    /** Scanned reasoning parts whose $.text was empty (native candidates). */
+    reasoningEmptyTextParts: number
+    latency: LatencySummary
+    toolOverflow: ToolOverflow
   }
   active: { fromSeq: number; levelTokens: number | null; composition: CompositionEntry[] }
   compactions: CompactionInfo[]
@@ -102,14 +146,25 @@ export type SessionAnalysis = {
   /** session_v2 parent/fork links (graph readiness); null when absent. */
   parentId: string | null
   forkSessionId: string | null
-  /** Encoded reasoning blobs excluded from composition (see notes). */
+  /** Encoded reasoning blobs excluded from composition (see notes).
+   * reasoningNativeSession is the whole session; reasoningNativeActive is
+   * only the active window (after the last compaction's keepSeq).
+   * The reasoningNative field is kept as the session-wide alias. */
   reasoningNative: { bytes: number; chars: number; parts: number }
+  reasoningNativeSession: { bytes: number; chars: number; parts: number }
+  reasoningNativeActive: { bytes: number; chars: number; parts: number }
+  fixedPrefix: FixedPrefix
+  todos: TodoSummary
+  fanOut: FanOut
   /** Synthetic-message template buckets by first-80-char hash (text never emitted). */
   syntheticPrefixes: { hash: string; count: number; bytes: number }[]
   /** Internal (compare only; not serialized by toContextJson). */
   toolOutput: ToolOutputTotal[]
   /** Internal (compare only): sha256 hex of the first user message text. */
   firstUserSha256: string | null
+  /** Internal (compare only): character length of the first user message
+   * text; null when no first user text exists. */
+  firstUserLength: number | null
 }
 
 /** Level thresholds from --levels ("50k,200k", "1m", plain numbers). */
@@ -138,6 +193,7 @@ type MsgRow = {
   tin: unknown; tout: unknown; treason: unknown; tread: unknown; twrite: unknown
   textLen: unknown; textBytes: unknown; summaryLen: unknown; summaryBytes: unknown; keepID: unknown; modelId: unknown
   agent: unknown; reason: unknown; mcost: unknown
+  tCreated: unknown; tFirstToken: unknown; tStreamed: unknown; tCompleted: unknown
 }
 
 type Entry = { seq: number; category: Category; bytes: number; chars: number; tool?: string }
@@ -181,7 +237,11 @@ export const analyzeSessionDetailed = (options: {
           json_extract(data,'$.model.id') AS modelId,
           json_extract(data,'$.agent') AS agent,
           json_extract(data,'$.reason') AS reason,
-          json_extract(data,'$.cost') AS mcost
+          json_extract(data,'$.cost') AS mcost,
+          json_extract(data,'$.time.created') AS tCreated,
+          json_extract(data,'$.time.firstToken') AS tFirstToken,
+          json_extract(data,'$.time.streamed') AS tStreamed,
+          json_extract(data,'$.time.completed') AS tCompleted
         FROM session_message WHERE session_id = ? ORDER BY seq ASC`).all(options.sessionID) as MsgRow[]
     } catch (error) {
       return { ok: false, kind: "unreadable", reason: reasonOf(error) }
@@ -192,10 +252,16 @@ export const analyzeSessionDetailed = (options: {
     const notes: string[] = [
       "skill bucket is empty in v1: the store has no session_message type 'skill'; skill instructions ride inside system/synthetic messages",
       "composition bytes are UTF-8 byte lengths (sqlite length(cast(x as blob)) of stored text fields); chars is the sqlite length() character count of the same text; reasoning counts $.text only",
-      "reasoningNative reports encoded reasoning blobs ($.native.reasoningEncryptedContent / $.native.reasoningField) on reasoning parts whose $.text is empty; it is excluded from composition totals and shares, so the reasoning share understates encoded reasoning",
+      "reasoningNativeSession reports encoded reasoning blobs ($.native.reasoningEncryptedContent / $.native.reasoningField / $.native.reasoningOpaque) on reasoning parts whose $.text is empty, session-wide; reasoningNativeActive is the same blobs inside the active window only (after the last compaction keepSeq); the legacy reasoningNative field is the session-wide scope; both are excluded from composition totals and shares, so the reasoning share understates encoded reasoning; reasoningPartsScanned/reasoningEmptyTextParts (totals) say how many reasoning parts were scanned and how many were text-empty (scanned=0 reads unmeasurable, not measured-empty)",
       "levelTokens are measured prompt tokens (input+cache.read+cache.write); composition shares are byte-based and approximate",
       "skill text rides inside synthetic/system messages in this store; their composition share is the v1 proxy for instruction cost (no separate skill accounting)",
-      "syntheticPrefixes groups synthetic messages by sha256(first 80 chars) prefix (8 hex) with count and total UTF-8 bytes: a template-repetition proxy only, not claimed to be skill identity; message text is never emitted",
+      "syntheticPrefixes groups synthetic messages by sha256(first 80 chars) prefix (8 hex = 32-bit, slice is UTF-16 code-unit based) with count and total UTF-8 bytes: a template-repetition proxy only, not claimed to be skill identity; message text is never emitted; threat note: an unsalted 32-bit hash lets anyone who can guess a template verify membership, so treat buckets as template fingerprints, not anonymised text",
+      "fixedPrefix lengths come from instruction_state (current values) joined to instruction_blob (chars = sqlite length(), bytes = UTF-8 blob length, tokensEst = round(bytes/4)); blob text never leaves the store; changedMidSession compares initial vs current hash maps",
+      "latency: ttftMs = firstToken-created, streamMs = (streamed ?? completed)-firstToken, totalMs = completed-created, per $.time.* on assistant messages; medians/p90 over messages carrying those fields (missing or negative samples excluded per metric)",
+      "cacheWriteReported is false when no assistant reports cache-write tokens (the provider does not report writes); cache hit rates then have no write side and saturate differently across providers",
+      "toolOverflow counts session_part tool parts: truncatedParts = state.metadata.truncated true, capHits = output text bytes > 51200, outputPaths = state.metadata.outputPath present",
+      "todos maxPendingAgeMs is approximate: identity is the exact todo content string (hashed internally, never emitted), age spans first-to-last open appearance across todowrite snapshots by part time, so reworded content resets the clock",
+      "fanOut depth walks the session_v2 parent chain bounded at 32; it is null when the chain exceeds the bound, cycles, or session_v2 is unavailable",
       "series cost is per-request $.cost when present; no cache-write cost share is reported because the store carries no per-request cost breakdown by cache class",
     ]
     const idToSeq = new Map<string, number>()
@@ -203,18 +269,49 @@ export const analyzeSessionDetailed = (options: {
     const firstSeq = msgs[0].seq
     const lastSeq = msgs[msgs.length - 1].seq
 
+    // Compaction windows are resolved BEFORE the part scan so native
+    // reasoning can be split session-wide vs active-window in one pass.
+    const compactionMsgs = msgs.filter((m) => m.type === "compaction")
+    const keepSeqOf = (m: MsgRow): number | null => (typeof m.keepID === "string" ? idToSeq.get(m.keepID) ?? null : null)
+    const windowStartBefore = (seq: number): number => {
+      // start of the window active just before seq: the latest compaction
+      // strictly before seq contributes its keepSeq (or its own seq).
+      let start = firstSeq
+      for (const c of compactionMsgs) {
+        if (c.seq >= seq) break
+        start = keepSeqOf(c) ?? c.seq
+      }
+      return start
+    }
+    const lastCompaction = compactionMsgs.length > 0 ? compactionMsgs[compactionMsgs.length - 1] : null
+    const activeFrom = lastCompaction ? (keepSeqOf(lastCompaction) ?? lastCompaction.seq) : firstSeq
+    const seqToTime = new Map<number, unknown>()
+    for (const m of msgs) seqToTime.set(m.seq, m.time_created)
+
     const entries: Entry[] = []
     const push = (seq: number, category: Category, bytes: number | null, chars: number | null, tool?: string) => {
       if (bytes === null || bytes <= 0) return
       entries.push({ seq, category, bytes, chars: chars ?? bytes, ...(tool ? { tool } : {}) })
     }
-    const reasoningNative = { bytes: 0, chars: 0, parts: 0 }
-    const countNative = (bytes: number | null, chars: number | null) => {
+    const reasoningNativeSession = { bytes: 0, chars: 0, parts: 0 }
+    const reasoningNativeActive = { bytes: 0, chars: 0, parts: 0 }
+    let reasoningPartsScanned = 0
+    let reasoningEmptyTextParts = 0
+    const countNative = (seq: number, bytes: number | null, chars: number | null) => {
       if (bytes === null || bytes <= 0) return
-      reasoningNative.bytes += bytes
-      reasoningNative.chars += chars ?? bytes
-      reasoningNative.parts += 1
+      reasoningNativeSession.bytes += bytes
+      reasoningNativeSession.chars += chars ?? bytes
+      reasoningNativeSession.parts += 1
+      if (seq >= activeFrom) {
+        reasoningNativeActive.bytes += bytes
+        reasoningNativeActive.chars += chars ?? bytes
+        reasoningNativeActive.parts += 1
+      }
     }
+    const toolOverflow: ToolOverflow = { parts: 0, truncatedParts: 0, capHits: 0, outputPaths: 0 }
+    let todoWrites = 0
+    let todoOpenAtEnd: number | null = null
+    const todoOpenSpan = new Map<string, { first: number; last: number }>()
     for (const m of msgs) {
       if (m.type === "user" || m.type === "system" || m.type === "synthetic") push(m.seq, m.type, numOr(m.textBytes), numOr(m.textLen))
       else if (m.type === "compaction") push(m.seq, "compaction", numOr(m.summaryBytes), numOr(m.summaryLen))
@@ -238,12 +335,16 @@ export const analyzeSessionDetailed = (options: {
           CASE WHEN json_type(p.data,'$.state.content') = 'array'
             THEN COALESCE((SELECT SUM(length(cast(json_extract(value,'$.text') as blob))) FROM json_each(json_extract(p.data,'$.state.content'))), 0)
             ELSE 0 END AS contentBytes,
-          COALESCE(length(cast(json_extract(p.data,'$.native.reasoningEncryptedContent') as blob)), 0) + COALESCE(length(cast(json_extract(p.data,'$.native.reasoningField') as blob)), 0) + CASE WHEN json_type(p.data,'$.native') = 'text' THEN length(cast(json_extract(p.data,'$.native') as blob)) ELSE 0 END AS nativeBytes,
-          COALESCE(length(json_extract(p.data,'$.native.reasoningEncryptedContent')), 0) + COALESCE(length(json_extract(p.data,'$.native.reasoningField')), 0) + CASE WHEN json_type(p.data,'$.native') = 'text' THEN length(json_extract(p.data,'$.native')) ELSE 0 END AS nativeChars,
-          json_extract(p.data,'$.name') AS toolName
+          COALESCE(length(cast(json_extract(p.data,'$.native.reasoningEncryptedContent') as blob)), 0) + COALESCE(length(cast(json_extract(p.data,'$.native.reasoningField') as blob)), 0) + COALESCE(length(cast(json_extract(p.data,'$.native.reasoningOpaque') as blob)), 0) + CASE WHEN json_type(p.data,'$.native') = 'text' THEN length(cast(json_extract(p.data,'$.native') as blob)) ELSE 0 END AS nativeBytes,
+          COALESCE(length(json_extract(p.data,'$.native.reasoningEncryptedContent')), 0) + COALESCE(length(json_extract(p.data,'$.native.reasoningField')), 0) + COALESCE(length(json_extract(p.data,'$.native.reasoningOpaque')), 0) + CASE WHEN json_type(p.data,'$.native') = 'text' THEN length(json_extract(p.data,'$.native')) ELSE 0 END AS nativeChars,
+          json_extract(p.data,'$.name') AS toolName,
+          p.time_created AS partTime,
+          json_extract(p.data,'$.state.metadata.truncated') AS metaTrunc,
+          json_extract(p.data,'$.state.metadata.outputPath') AS metaOutputPath,
+          CASE WHEN json_extract(p.data,'$.name') = 'todowrite' THEN json_extract(p.data,'$.state.input.todos') ELSE NULL END AS todosJson
         FROM session_part p JOIN session_message m ON m.id = p.message_id
         WHERE p.session_id = ? ORDER BY m.seq ASC, p.ordinal ASC`).all(options.sessionID) as {
-        seq: number; ptype: unknown; textLen: unknown; textBytes: unknown; outLen: unknown; outBytes: unknown; contentLen: unknown; contentBytes: unknown; nativeBytes: unknown; nativeChars: unknown; toolName: unknown
+        seq: number; ptype: unknown; textLen: unknown; textBytes: unknown; outLen: unknown; outBytes: unknown; contentLen: unknown; contentBytes: unknown; nativeBytes: unknown; nativeChars: unknown; toolName: unknown; partTime: unknown; metaTrunc: unknown; metaOutputPath: unknown; todosJson: unknown
       }[]
       partRows = rows.length
       for (const r of rows) {
@@ -253,9 +354,44 @@ export const analyzeSessionDetailed = (options: {
         if (r.ptype === "text") push(r.seq, "text", bytes, chars)
         else if (r.ptype === "reasoning") {
           push(r.seq, "reasoning", bytes, chars)
-          if (chars <= 0) countNative(numOr(r.nativeBytes), numOr(r.nativeChars))
+          reasoningPartsScanned += 1
+          if (chars <= 0) {
+            reasoningEmptyTextParts += 1
+            countNative(r.seq, numOr(r.nativeBytes), numOr(r.nativeChars))
+          }
         }
-        else if (r.ptype === "tool") push(r.seq, "tool", (numOr(r.outBytes) ?? 0) + (numOr(r.contentBytes) ?? 0), (numOr(r.outLen) ?? 0) + (numOr(r.contentLen) ?? 0), typeof r.toolName === "string" && r.toolName ? maskText(r.toolName) : "unknown")
+        else if (r.ptype === "tool") {
+          const toolBytes = (numOr(r.outBytes) ?? 0) + (numOr(r.contentBytes) ?? 0)
+          const toolChars = (numOr(r.outLen) ?? 0) + (numOr(r.contentLen) ?? 0)
+          toolOverflow.parts += 1
+          if (r.metaTrunc === true || r.metaTrunc === 1) toolOverflow.truncatedParts += 1
+          if (typeof r.metaOutputPath === "string" && r.metaOutputPath.length > 0) toolOverflow.outputPaths += 1
+          if (toolBytes > 51200) toolOverflow.capHits += 1
+          push(r.seq, "tool", toolBytes, toolChars, typeof r.toolName === "string" && r.toolName ? maskText(r.toolName) : "unknown")
+          if (r.toolName === "todowrite") {
+            todoWrites += 1
+            let items: unknown = null
+            try { items = typeof r.todosJson === "string" ? JSON.parse(r.todosJson) as unknown : r.todosJson } catch { items = null }
+            if (Array.isArray(items)) {
+              const at = numOr(r.partTime) ?? numOr(seqToTime.get(r.seq))
+              let open = 0
+              for (const item of items) {
+                const dict = item !== null && typeof item === "object" ? item as Record<string, unknown> : {}
+                if (typeof dict.content !== "string") continue
+                const status = typeof dict.status === "string" ? dict.status : ""
+                if (status === "completed" || status === "cancelled") continue
+                open += 1
+                if (at !== null) {
+                  const key = createHash("sha256").update(dict.content, "utf8").digest("hex")
+                  const span = todoOpenSpan.get(key)
+                  if (span) { span.last = Math.max(span.last, at); span.first = Math.min(span.first, at) }
+                  else todoOpenSpan.set(key, { first: at, last: at })
+                }
+              }
+              todoOpenAtEnd = open
+            }
+          }
+        }
         else push(r.seq, "other", bytes, chars)
       }
     } catch {
@@ -281,8 +417,8 @@ export const analyzeSessionDetailed = (options: {
           CASE WHEN json_type(jt.value,'$.state.content') = 'array'
             THEN COALESCE((SELECT SUM(length(cast(json_extract(je.value,'$.text') as blob))) FROM json_each(json_extract(jt.value,'$.state.content')) AS je), 0)
             ELSE 0 END AS contentBytes,
-          COALESCE(length(cast(json_extract(jt.value,'$.native.reasoningEncryptedContent') as blob)), 0) + COALESCE(length(cast(json_extract(jt.value,'$.native.reasoningField') as blob)), 0) + CASE WHEN json_type(jt.value,'$.native') = 'text' THEN length(cast(json_extract(jt.value,'$.native') as blob)) ELSE 0 END AS nativeBytes,
-          COALESCE(length(json_extract(jt.value,'$.native.reasoningEncryptedContent')), 0) + COALESCE(length(json_extract(jt.value,'$.native.reasoningField')), 0) + CASE WHEN json_type(jt.value,'$.native') = 'text' THEN length(json_extract(jt.value,'$.native')) ELSE 0 END AS nativeChars,
+          COALESCE(length(cast(json_extract(jt.value,'$.native.reasoningEncryptedContent') as blob)), 0) + COALESCE(length(cast(json_extract(jt.value,'$.native.reasoningField') as blob)), 0) + COALESCE(length(cast(json_extract(jt.value,'$.native.reasoningOpaque') as blob)), 0) + CASE WHEN json_type(jt.value,'$.native') = 'text' THEN length(cast(json_extract(jt.value,'$.native') as blob)) ELSE 0 END AS nativeBytes,
+          COALESCE(length(json_extract(jt.value,'$.native.reasoningEncryptedContent')), 0) + COALESCE(length(json_extract(jt.value,'$.native.reasoningField')), 0) + COALESCE(length(json_extract(jt.value,'$.native.reasoningOpaque')), 0) + CASE WHEN json_type(jt.value,'$.native') = 'text' THEN length(json_extract(jt.value,'$.native')) ELSE 0 END AS nativeChars,
           json_extract(jt.value,'$.name') AS toolName
         FROM session_message m, json_each(m.data,'$.content') jt
         WHERE m.session_id = ? AND m.type = 'assistant' AND json_type(m.data,'$.content') = 'array'`).all(options.sessionID) as {
@@ -295,7 +431,11 @@ export const analyzeSessionDetailed = (options: {
         if (r.ctype === "text") push(r.seq, "text", bytes, chars)
         else if (r.ctype === "reasoning") {
           push(r.seq, "reasoning", bytes, chars)
-          if (chars <= 0) countNative(numOr(r.nativeBytes), numOr(r.nativeChars))
+          reasoningPartsScanned += 1
+          if (chars <= 0) {
+            reasoningEmptyTextParts += 1
+            countNative(r.seq, numOr(r.nativeBytes), numOr(r.nativeChars))
+          }
         }
         else if (r.ctype === "tool") push(r.seq, "tool", (numOr(r.outBytes) ?? 0) + (numOr(r.contentBytes) ?? 0), (numOr(r.outLen) ?? 0) + (numOr(r.contentLen) ?? 0), typeof r.toolName === "string" && r.toolName ? maskText(r.toolName) : "unknown")
       }
@@ -304,6 +444,9 @@ export const analyzeSessionDetailed = (options: {
     }
 
     entries.sort((a, b) => a.seq - b.seq)
+    if (reasoningPartsScanned === 0) {
+      notes.push("reasoning parts scanned 0: native reasoning is unmeasurable in this store (0 scanned does not read as measured-empty)")
+    }
 
     // Prefix checkpoints per distinct seq: snapshot(from,to) is a diff of
     // two checkpoint totals, so any window costs one binary search.
@@ -390,6 +533,49 @@ export const analyzeSessionDetailed = (options: {
     const promptTokens = tokened.reduce((s, a) => s + (a.prompt ?? 0), 0)
     const cacheReadTotal = tokened.reduce((s, a) => s + a.read, 0)
     const cacheWriteTotal = tokened.reduce((s, a) => s + a.write, 0)
+    const cacheWriteReported = assistants.some((a) => a.write > 0)
+
+    // Latency over assistant messages carrying $.time.* (independent of
+    // token presence). Each metric excludes its own missing/negative
+    // samples; requests counts messages contributing at least one sample.
+    const latencySamples = (pick: (m: MsgRow) => number | null): number[] => {
+      const out: number[] = []
+      for (const m of msgs) {
+        if (m.type !== "assistant") continue
+        const v = pick(m)
+        if (v !== null && v >= 0) out.push(v)
+      }
+      return out.sort((a, b) => a - b)
+    }
+    const spanOf = (from: unknown, to: unknown): number | null => {
+      const a = numOr(from)
+      const b = numOr(to)
+      return a !== null && b !== null ? b - a : null
+    }
+    const ttftSamples = latencySamples((m) => spanOf(m.tCreated, m.tFirstToken))
+    const streamSamples = latencySamples((m) => {
+      const first = numOr(m.tFirstToken)
+      const end = numOr(m.tStreamed) ?? numOr(m.tCompleted)
+      return first !== null && end !== null ? end - first : null
+    })
+    const totalSamples = latencySamples((m) => spanOf(m.tCreated, m.tCompleted))
+    const medianOf = (xs: number[]): number | null => {
+      if (xs.length === 0) return null
+      const mid = Math.floor(xs.length / 2)
+      return xs.length % 2 === 1 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2
+    }
+    const p90Of = (xs: number[]): number | null => {
+      if (xs.length === 0) return null
+      return xs[Math.min(xs.length - 1, Math.ceil(0.9 * xs.length) - 1)]
+    }
+    const latencyRequests = msgs.filter((m) => m.type === "assistant" && (spanOf(m.tCreated, m.tFirstToken) !== null || spanOf(m.tCreated, m.tCompleted) !== null || (numOr(m.tFirstToken) !== null && (numOr(m.tStreamed) ?? numOr(m.tCompleted)) !== null))).length
+    const latency: LatencySummary = {
+      requests: latencyRequests,
+      ttftMsMed: medianOf(ttftSamples),
+      ttftMsP90: p90Of(ttftSamples),
+      streamMsMed: medianOf(streamSamples),
+      totalMsMed: medianOf(totalSamples),
+    }
 
     let cost: number | null = null
     let parentId: string | null = null
@@ -409,24 +595,37 @@ export const analyzeSessionDetailed = (options: {
     } catch {
       // parent/fork columns are best-effort (older/minimal stores lack them)
     }
+    const fanOut: FanOut = { children: 0, depth: null }
+    try {
+      const childRow = db.query("SELECT COUNT(*) AS n FROM session_v2 WHERE parent_id = ?").get(options.sessionID) as { n: unknown } | null
+      const childCount = numOr(childRow?.n)
+      if (childCount !== null) fanOut.children = childCount
+      if (parentId === null) {
+        fanOut.depth = 0
+      } else {
+        let cur: string | null = parentId
+        let steps = 0
+        let ok = true
+        const seen = new Set<string>([options.sessionID])
+        while (cur !== null) {
+          if (seen.has(cur)) { ok = false; break }
+          seen.add(cur)
+          steps += 1
+          if (steps > 32) { ok = false; break }
+          const prow = db.query("SELECT parent_id AS p FROM session_v2 WHERE id = ?").get(cur) as { p: unknown } | null
+          if (prow === null) { ok = false; break }
+          cur = typeof prow.p === "string" && prow.p.length > 0 ? prow.p : null
+        }
+        fanOut.depth = ok ? steps : null
+      }
+    } catch {
+      // fan-out is best-effort (session_v2 graph may be absent)
+    }
     if (cost === null) {
       let sum = 0
       let seen = false
       for (const m of msgs) { const c = numOr(m.mcost); if (c !== null) { sum += c; seen = true } }
       cost = seen ? sum : null
-    }
-
-    const compactionMsgs = msgs.filter((m) => m.type === "compaction")
-    const keepSeqOf = (m: MsgRow): number | null => (typeof m.keepID === "string" ? idToSeq.get(m.keepID) ?? null : null)
-    const windowStartBefore = (seq: number): number => {
-      // start of the window active just before seq: the latest compaction
-      // strictly before seq contributes its keepSeq (or its own seq).
-      let start = firstSeq
-      for (const c of compactionMsgs) {
-        if (c.seq >= seq) break
-        start = keepSeqOf(c) ?? c.seq
-      }
-      return start
     }
 
     const compactions: CompactionInfo[] = compactionMsgs.map((c, idx) => {
@@ -488,8 +687,6 @@ export const analyzeSessionDetailed = (options: {
       })
     }
 
-    const lastComp = compactionMsgs.length > 0 ? compactionMsgs[compactionMsgs.length - 1] : null
-    const activeFrom = lastComp ? (keepSeqOf(lastComp) ?? lastComp.seq) : firstSeq
     const lastTokened = tokened.length > 0 ? tokened[tokened.length - 1] : null
     const active = {
       fromSeq: activeFrom,
@@ -515,21 +712,70 @@ export const analyzeSessionDetailed = (options: {
     }
     const syntheticPrefixes = [...syntheticMap.values()].sort((a, b) => b.bytes - a.bytes || b.count - a.count || (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0)).slice(0, 10)
 
-    let firstUserSha256: string | null = null
+    const fixedPrefix: FixedPrefix = { entries: [], totalChars: 0, totalBytes: 0, totalTokensEst: 0, changedMidSession: false }
     try {
-      const row = db.query("SELECT json_extract(data,'$.text') AS txt FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC LIMIT 1").get(options.sessionID) as { txt: unknown } | null
+      const fpRow = db.query("SELECT initial_values AS initV, current_values AS curV FROM instruction_state WHERE session_id = ?").get(options.sessionID) as { initV: unknown; curV: unknown } | null
+      if (fpRow) {
+        const parseMap = (v: unknown): Record<string, string> => {
+          try {
+            const parsed = (typeof v === "string" ? JSON.parse(v) as unknown : v)
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+              const out: Record<string, string> = {}
+              for (const [k, val] of Object.entries(parsed as Record<string, unknown>)) if (typeof val === "string") out[k] = val
+              return out
+            }
+          } catch {
+            // unparseable state map reads as empty (best-effort)
+          }
+          return {}
+        }
+        const initialMap = parseMap(fpRow.initV)
+        const currentMapRaw = parseMap(fpRow.curV)
+        const currentMap = Object.keys(currentMapRaw).length > 0 ? currentMapRaw : initialMap
+        const allKeys = new Set<string>([...Object.keys(initialMap), ...Object.keys(currentMap)])
+        fixedPrefix.changedMidSession = [...allKeys].some((k) => initialMap[k] !== currentMap[k])
+        const blobQ = db.query("SELECT length(value) AS chars, length(cast(value as blob)) AS bytes FROM instruction_blob WHERE hash = ?")
+        for (const key of Object.keys(currentMap)) {
+          const grow = blobQ.get(currentMap[key]) as { chars: unknown; bytes: unknown } | null
+          const chars = numOr(grow?.chars) ?? 0
+          const bytes = numOr(grow?.bytes) ?? 0
+          fixedPrefix.entries.push({ key: maskText(key), chars, bytes, tokensEst: Math.round(bytes / 4) })
+        }
+        fixedPrefix.entries.sort((a, b) => b.bytes - a.bytes || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+        fixedPrefix.totalChars = fixedPrefix.entries.reduce((s, e) => s + e.chars, 0)
+        fixedPrefix.totalBytes = fixedPrefix.entries.reduce((s, e) => s + e.bytes, 0)
+        fixedPrefix.totalTokensEst = fixedPrefix.entries.reduce((s, e) => s + e.tokensEst, 0)
+      }
+    } catch {
+      warnings.push("instruction_state unavailable; fixedPrefix empty")
+    }
+
+    let firstUserSha256: string | null = null
+    let firstUserLength: number | null = null
+    try {
+      const row = db.query("SELECT json_extract(data,'$.text') AS txt, length(json_extract(data,'$.text')) AS txtLen FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC LIMIT 1").get(options.sessionID) as { txt: unknown; txtLen: unknown } | null
       let firstText = row && typeof row.txt === "string" ? row.txt : null
+      let firstLen = firstText !== null ? numOr(row?.txtLen) ?? firstText.length : null
       if (firstText === null) {
         try {
-          const crow = db.query("SELECT json_extract(data,'$.content[0].text') AS txt FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC LIMIT 1").get(options.sessionID) as { txt: unknown } | null
-          if (crow && typeof crow.txt === "string") firstText = crow.txt
+          const crow = db.query("SELECT json_extract(data,'$.content[0].text') AS txt, length(json_extract(data,'$.content[0].text')) AS txtLen FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC LIMIT 1").get(options.sessionID) as { txt: unknown; txtLen: unknown } | null
+          if (crow && typeof crow.txt === "string") { firstText = crow.txt; firstLen = numOr(crow.txtLen) ?? crow.txt.length }
         } catch {
           // content-shaped first user text is best-effort
         }
       }
-      if (firstText !== null) firstUserSha256 = createHash("sha256").update(firstText, "utf8").digest("hex")
+      if (firstText !== null) {
+        firstUserSha256 = createHash("sha256").update(firstText, "utf8").digest("hex")
+        firstUserLength = firstLen
+      }
     } catch {
       // first-user hash is best-effort (compare hints only)
+    }
+
+    const todos: TodoSummary = {
+      writes: todoWrites,
+      openAtEnd: todoOpenAtEnd ?? 0,
+      maxPendingAgeMs: todoOpenSpan.size > 0 ? Math.max(...[...todoOpenSpan.values()].map((s) => s.last - s.first)) : null,
     }
 
     const toolTotals = new Map<string, { bytes: number; runs: number }>()
@@ -558,6 +804,11 @@ export const analyzeSessionDetailed = (options: {
         cacheWrite: cacheWriteTotal,
         cost,
         cacheHitRate: promptTokens > 0 ? round4(cacheReadTotal / promptTokens) : null,
+        cacheWriteReported,
+        reasoningPartsScanned,
+        reasoningEmptyTextParts,
+        latency,
+        toolOverflow,
       },
       active,
       compactions,
@@ -575,10 +826,16 @@ export const analyzeSessionDetailed = (options: {
       warnings: [...new Set(warnings)],
       parentId,
       forkSessionId,
-      reasoningNative,
+      reasoningNative: reasoningNativeSession,
+      reasoningNativeSession,
+      reasoningNativeActive,
+      fixedPrefix,
+      todos,
+      fanOut,
       syntheticPrefixes,
       toolOutput,
       firstUserSha256,
+      firstUserLength,
     }
     return { ok: true, analysis }
   } finally {
@@ -609,7 +866,12 @@ export const toContextJson = (analysis: SessionAnalysis, generatedAt: string): R
     models: analysis.models,
     parentId: analysis.parentId,
     forkSessionId: analysis.forkSessionId,
+    reasoningNativeSession: analysis.reasoningNativeSession,
+    reasoningNativeActive: analysis.reasoningNativeActive,
     reasoningNative: analysis.reasoningNative,
+    fixedPrefix: analysis.fixedPrefix,
+    todos: analysis.todos,
+    fanOut: analysis.fanOut,
     syntheticPrefixes: analysis.syntheticPrefixes,
     totals: analysis.totals,
     active: analysis.active,
@@ -626,13 +888,30 @@ export const toContextJson = (analysis: SessionAnalysis, generatedAt: string): R
 const pct = (share: number): string => `${(share * 100).toFixed(1)}%`
 const bar = (share: number): string => "█".repeat(Math.max(share > 0 ? 1 : 0, Math.round(share * 20)))
 const tokText = (value: number | null): string => (value === null ? "n/a" : `${value} tok`)
+const fmtK = (value: number): string => (value >= 1000 ? `${Math.round(value / 1000)}k` : String(value))
+const msText = (value: number | null): string => (value === null ? "n/a" : `${Math.round(value)}ms`)
 
 export const formatContext = (analysis: SessionAnalysis): string => {
   const t = analysis.totals
+  const writeNote = t.cacheWriteReported ? "" : " (write unreported)"
   const lines: string[] = [
-    `context: ${analysis.sessionID} · ${t.assistantRequests} requests · prompt ${t.promptTokens} tok · cache write ${t.cacheWrite} tok${t.cacheHitRate !== null ? ` · cache hit ${pct(t.cacheHitRate)}` : ""}`,
-    `active: from seq ${analysis.active.fromSeq} · level ${tokText(analysis.active.levelTokens)}${analysis.agent ? ` · agent ${analysis.agent}` : ""}${analysis.models.length > 0 ? ` · models ${analysis.models.join(", ")}` : ""}${analysis.parentId ? ` · parent ${analysis.parentId}` : ""}${analysis.forkSessionId ? ` · fork ${analysis.forkSessionId}` : ""}`,
+    `context: ${analysis.sessionID} · ${t.assistantRequests} requests · prompt ${t.promptTokens} tok · cache write ${t.cacheWrite} tok${t.cacheHitRate !== null ? ` · cache hit ${pct(t.cacheHitRate)}${writeNote}` : writeNote}`,
+    `active: from seq ${analysis.active.fromSeq} · level ${tokText(analysis.active.levelTokens)}${analysis.agent ? ` · agent ${analysis.agent}` : ""}${analysis.models.length > 0 ? ` · models ${analysis.models.join(", ")}` : ""}${analysis.parentId ? ` · parent ${analysis.parentId}` : ""}${analysis.forkSessionId ? ` · fork ${analysis.forkSessionId}` : ""}${analysis.fanOut.children > 0 ? ` · fan-out ${analysis.fanOut.children} children` : ""}`,
   ]
+  if (analysis.fixedPrefix.entries.length > 0) {
+    const fp = analysis.fixedPrefix
+    const top = fp.entries.slice(0, 3).map((e) => `${e.key.replace(/^core\//, "")} ${fmtK(e.chars)}`).join(", ")
+    lines.push(`fixed prefix: ${fmtK(fp.totalChars)} char (~${fmtK(fp.totalTokensEst)} tok) — ${top}${fp.changedMidSession ? " (changed mid-session)" : ""}`)
+  }
+  if (t.latency.requests > 0) {
+    lines.push(`latency: ttft med ${msText(t.latency.ttftMsMed)} · ttft p90 ${msText(t.latency.ttftMsP90)} · stream med ${msText(t.latency.streamMsMed)} · total med ${msText(t.latency.totalMsMed)} (${t.latency.requests} requests)`)
+  }
+  if (analysis.todos.writes > 0) {
+    lines.push(`todos: ${analysis.todos.writes} writes · open at end ${analysis.todos.openAtEnd} · max pending age ${msText(analysis.todos.maxPendingAgeMs)}`)
+  }
+  if (t.toolOverflow.parts > 0) {
+    lines.push(`tool overflow: ${t.toolOverflow.parts} tool parts · ${t.toolOverflow.truncatedParts} truncated · ${t.toolOverflow.capHits} cap hits (>51200 B) · ${t.toolOverflow.outputPaths} output paths`)
+  }
   lines.push("active composition:")
   if (analysis.active.composition.length === 0) {
     lines.push("  (no composition bytes recorded)")
@@ -648,7 +927,7 @@ export const formatContext = (analysis: SessionAnalysis): string => {
     lines.push("* reduction below 50% (low-effectiveness compaction)")
   }
   if (analysis.reasoningNative.parts > 0) {
-    lines.push(`warn: encoded reasoning not counted in composition (${analysis.reasoningNative.bytes} bytes in ${analysis.reasoningNative.parts} native parts; reasoning share understated)`)
+    lines.push(`warn: encoded reasoning not counted in composition (${analysis.reasoningNativeActive.bytes} bytes in ${analysis.reasoningNativeActive.parts} native parts, active window; session total ${analysis.reasoningNativeSession.bytes} bytes in ${analysis.reasoningNativeSession.parts} parts; reasoning share understated)`)
   }
   if (analysis.syntheticPrefixes.length > 0) {
     const top = analysis.syntheticPrefixes[0]

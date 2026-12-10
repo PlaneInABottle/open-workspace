@@ -25,11 +25,26 @@ const buildDb = async (withParts = true): Promise<string> => {
   const db = new Database(dbPath)
   db.run(V2)
   db.run(MSG)
+  db.run("CREATE TABLE instruction_blob (hash TEXT PRIMARY KEY, value TEXT NOT NULL)")
+  db.run("CREATE TABLE instruction_state (session_id TEXT PRIMARY KEY, epoch_start INTEGER NOT NULL, through_seq INTEGER NOT NULL, initial_values TEXT NOT NULL, current_values TEXT NOT NULL)")
   if (withParts) db.run(PART)
   db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_ctx','p','s','/w','v',1.5)")
   db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_second','p','s','/w','v',0.5)")
   db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost, parent_id, fork_session_id) VALUES ('ses_tr','p','s','/w','v',2,'ses_parent','ses_fork')")
   db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_keep','p','s','/w','v',0.25)")
+  db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost, parent_id) VALUES ('ses_rich','p','s','/w','v',1,'ses_mid')")
+  db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost, parent_id) VALUES ('ses_mid','p','s','/w','v',0,'ses_root')")
+  db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_root','p','s','/w','v',0)")
+  db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost, parent_id) VALUES ('ses_rich_child','p','s','/w','v',0,'ses_rich')")
+  db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_long_a','p','s','/w','v',0.5)")
+  db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_long_b','p','s','/w','v',0.5)")
+  const hashI0 = "a".repeat(64)
+  const hashI1 = "b".repeat(64)
+  const hashS = "c".repeat(64)
+  db.prepare("INSERT INTO instruction_blob (hash, value) VALUES (?, ?)").run(hashI0, "i".repeat(10))
+  db.prepare("INSERT INTO instruction_blob (hash, value) VALUES (?, ?)").run(hashI1, "I".repeat(100))
+  db.prepare("INSERT INTO instruction_blob (hash, value) VALUES (?, ?)").run(hashS, "S".repeat(40))
+  db.prepare("INSERT INTO instruction_state (session_id, epoch_start, through_seq, initial_values, current_values) VALUES (?, ?, ?, ?, ?)").run("ses_rich", 4, 7, JSON.stringify({ "core/instructions": hashI0, "core/skill-guidance": hashS }), JSON.stringify({ "core/instructions": hashI1, "core/skill-guidance": hashS }))
   const msg = db.prepare("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
   const M = (id: string, sid: string, type: string, seq: number, data: unknown) => msg.run(id, sid, type, seq, 1000 + seq, 0, JSON.stringify(data))
   M("m1", "ses_ctx", "user", 1, { text: "hello task" })
@@ -52,6 +67,18 @@ const buildDb = async (withParts = true): Promise<string> => {
   M("m_k2", "ses_keep", "assistant", 2, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 5, 0, 0, 0) })
   M("m_k3", "ses_keep", "compaction", 3, { reason: "auto", summary: "\u00f6z", metadata: { keepID: "nope-missing" } })
   M("m_k4", "ses_keep", "assistant", 4, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(50, 5, 0, 0, 0) })
+  const longText = "Please investigate the failing build and fix the root cause with evidence. ".repeat(2)
+  M("m_long_a1", "ses_long_a", "user", 1, { text: longText })
+  M("m_long_a2", "ses_long_a", "assistant", 2, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 5, 0, 0, 0) })
+  M("m_long_b1", "ses_long_b", "user", 1, { text: longText })
+  M("m_long_b2", "ses_long_b", "assistant", 2, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 5, 0, 25, 0) })
+  M("mr1", "ses_rich", "user", 1, { text: "rich start" })
+  M("mr2", "ses_rich", "assistant", 2, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 10, 400, 50, 5), time: { created: 10000, firstToken: 11000, streamed: 11500, completed: 12000 } })
+  M("mr3", "ses_rich", "user", 3, { text: "keep point" })
+  M("mr4", "ses_rich", "compaction", 4, { reason: "auto", summary: "sum", metadata: { keepID: "mr3" } })
+  M("mr5", "ses_rich", "assistant", 5, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 10, 400, 50, 5), time: { created: 20000, firstToken: 23000, streamed: 24500, completed: 25000 } })
+  M("mr6", "ses_rich", "assistant", 6, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 10, 400, 0, 5), time: { created: 30000, firstToken: 32000, streamed: 33000, completed: 34000 } })
+  M("mr7", "ses_rich", "assistant", 7, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 10, 400, 0, 5) })
   if (withParts) {
     const part = db.prepare("INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
     const P = (mid: string, sid: string, ord: number, data: unknown) => {
@@ -67,6 +94,13 @@ const buildDb = async (withParts = true): Promise<string> => {
     P("m_tr2", "ses_tr", 0, { type: "reasoning", text: "", native: { reasoningEncryptedContent: "\u015f".repeat(20) } })
     P("m_tr2", "ses_tr", 1, { type: "text", text: "\u015feker" })
     P("m_tr2", "ses_tr", 2, { type: "tool", name: "shell", state: { status: "completed", output: "\u00e7\u0131kt\u0131" } })
+    P("mr2", "ses_rich", 0, { type: "reasoning", text: "", native: { reasoningOpaque: "o".repeat(10) } })
+    P("mr5", "ses_rich", 0, { type: "reasoning", text: "", native: { reasoningEncryptedContent: "e".repeat(20) } })
+    P("mr5", "ses_rich", 1, { type: "reasoning", text: "filled", native: { reasoningEncryptedContent: "z".repeat(99) } })
+    P("mr5", "ses_rich", 2, { type: "tool", name: "execute", state: { status: "completed", output: "x".repeat(60000), content: [], metadata: { truncated: true, outputPath: "/tmp/spill.txt" } } })
+    P("mr5", "ses_rich", 3, { type: "tool", name: "read", state: { status: "completed", output: "small", content: [], metadata: { truncated: false } } })
+    part.run("mr6", "ses_rich", 0, "tool", null, 100000, 0, JSON.stringify({ type: "tool", name: "todowrite", state: { status: "completed", input: { todos: [{ content: "Alpha pending task item", status: "pending" }, { content: "Beta completed item", status: "completed" }] }, content: [], metadata: { truncated: false } } }))
+    part.run("mr7", "ses_rich", 0, "tool", null, 160000, 0, JSON.stringify({ type: "tool", name: "todowrite", state: { status: "completed", input: { todos: [{ content: "Alpha pending task item", status: "in_progress" }, { content: "Gamma pending task item", status: "pending" }] }, content: [], metadata: { truncated: false } } }))
   }
   db.close()
   return dbPath
@@ -247,8 +281,13 @@ describe("ow compare", () => {
     expect(payload.a.normalized.outputPerPrompt).toBeCloseTo(20 / 60700, 3)
     expect(payload.a.compactions).toBe(1)
     expect(payload.a.topToolOutput[0]).toEqual({ tool: "shell", bytes: 10, runs: 2 })
-    expect(payload.sameTaskHint).toBe(true)
+    // first user text is "hello task" (10 chars < 80): identical but too
+    // short to distinguish tasks, so the hint stays false (L4).
+    expect(payload.sameTaskHint).toBe(false)
+    expect(payload.a.firstUserLength).toBe(10)
+    expect(payload.b.firstUserLength).toBe(10)
     expect(payload.notes.join(" ")).toContain("identical first prompt")
+    expect(payload.notes.join(" ")).toContain("shorter than 80")
     for (const row of payload.levelDelta) {
       expect(row.aRequestsToReach).toBe(row.bRequestsToReach)
     }
@@ -286,5 +325,95 @@ describe("ow compare", () => {
     expect(badA.err).toContain("session a")
     const missing = await captureRun(["compare", "ses_ctx", "--db", dbPath])
     expect(missing.code).toBe(2)
+  })
+})
+
+describe("audit2/research fields", () => {
+  test("rich session: native split by scope, fixedPrefix, latency, overflow, todos, fanOut", async () => {
+    const dbPath = await buildDb()
+    const result = await captureRun(["context", "ses_rich", "--db", dbPath, "--json"])
+    expect(result.code).toBe(0)
+    const payload = JSON.parse(result.out) as Record<string, any>
+    // M1: session-wide vs active-window native reasoning (opaque + encrypted;
+    // the text-filled reasoning part must not fall into native).
+    expect(payload.reasoningNativeSession).toEqual({ bytes: 30, chars: 30, parts: 2 })
+    expect(payload.reasoningNativeActive).toEqual({ bytes: 20, chars: 20, parts: 1 })
+    expect(payload.reasoningNative).toEqual(payload.reasoningNativeSession)
+    expect(payload.totals.reasoningPartsScanned).toBe(3)
+    expect(payload.totals.reasoningEmptyTextParts).toBe(2)
+    // R2 latency medians/p90 over the three timed assistants.
+    expect(payload.totals.latency).toEqual({ requests: 3, ttftMsMed: 2000, ttftMsP90: 3000, streamMsMed: 1000, totalMsMed: 4000 })
+    expect(payload.totals.cacheWriteReported).toBe(true)
+    // R4 tool overflow (execute spill + read + two todowrite parts).
+    expect(payload.totals.toolOverflow).toEqual({ parts: 4, truncatedParts: 1, capHits: 1, outputPaths: 1 })
+    // R5 todos: Alpha open at 100000 and 160000 -> 60000ms span.
+    expect(payload.todos).toEqual({ writes: 2, openAtEnd: 2, maxPendingAgeMs: 60000 })
+    // R6 fan-out + R1 fixed prefix.
+    expect(payload.fanOut).toEqual({ children: 1, depth: 2 })
+    expect(payload.fixedPrefix).toEqual({
+      entries: [
+        { key: "core/instructions", chars: 100, bytes: 100, tokensEst: 25 },
+        { key: "core/skill-guidance", chars: 40, bytes: 40, tokensEst: 10 },
+      ],
+      totalChars: 140, totalBytes: 140, totalTokensEst: 35, changedMidSession: true,
+    })
+    // Private text never leaves: spill path and todo content stay in the store.
+    expect(result.out).not.toContain("spill")
+    expect(result.out).not.toContain("Alpha pending")
+    expect(payload.notes.join(" ")).toContain("reasoningOpaque")
+    expect(payload.notes.join(" ")).toContain("32-bit")
+    expect(payload.notes.join(" ")).toContain("maxPendingAgeMs is approximate")
+    const human = await captureRun(["context", "ses_rich", "--db", dbPath])
+    expect(human.code).toBe(0)
+    expect(human.out).toContain("fixed prefix:")
+    expect(human.out).toContain("latency: ttft med 2000ms")
+    expect(human.out).toContain("todos: 2 writes")
+    expect(human.out).toContain("tool overflow:")
+    expect(human.out).toContain("active window")
+  })
+
+  test("compare: long identical first prompts hint true; cacheWriteReported mismatch warns", async () => {
+    const dbPath = await buildDb()
+    const result = await captureRun(["compare", "ses_long_a", "ses_long_b", "--db", dbPath, "--json"])
+    expect(result.code).toBe(0)
+    const payload = JSON.parse(result.out) as Record<string, any>
+    expect(payload.sameTaskHint).toBe(true)
+    expect(payload.a.firstUserLength).toBeGreaterThanOrEqual(80)
+    expect(payload.a.firstUserLength).toBe(payload.b.firstUserLength)
+    expect(payload.a.cacheWriteReported).toBe(false)
+    expect(payload.b.cacheWriteReported).toBe(true)
+    expect(payload.notes.join(" ")).toContain("saturate differently")
+    const human = await captureRun(["compare", "ses_long_a", "ses_long_b", "--db", dbPath])
+    expect(human.code).toBe(0)
+    expect(human.out).toContain("cache-write reporting differs")
+    expect(human.out).toContain("same task hint")
+  })
+
+  test("unreported cache write + scanned-0 reasoning is labelled unmeasurable in notes", async () => {
+    const dbPath = await buildDb()
+    const ctx = await captureRun(["context", "ses_ctx", "--db", dbPath, "--json"])
+    const ctxPayload = JSON.parse(ctx.out) as Record<string, any>
+    expect(ctxPayload.totals.cacheWriteReported).toBe(false)
+    const ctxHuman = await captureRun(["context", "ses_ctx", "--db", dbPath])
+    expect(ctxHuman.out).toContain("(write unreported)")
+    const long = await captureRun(["context", "ses_long_a", "--db", dbPath, "--json"])
+    const longPayload = JSON.parse(long.out) as Record<string, any>
+    expect(longPayload.totals.reasoningPartsScanned).toBe(0)
+    expect(longPayload.notes.join(" ")).toContain("unmeasurable")
+    expect(longPayload.fixedPrefix.entries).toEqual([])
+  })
+
+  test("meta carries cacheWriteReported and fanOut", async () => {
+    const dbPath = await buildDb()
+    const rich = await captureRun(["meta", "ses_rich", "--db", dbPath, "--json"])
+    expect(rich.code).toBe(0)
+    const richPayload = JSON.parse(rich.out) as { meta: Record<string, any> }
+    expect(richPayload.meta.cacheWriteReported).toBe(true)
+    expect(richPayload.meta.fanOut).toEqual({ children: 1, depth: 2 })
+    const plain = await captureRun(["meta", "ses_ctx", "--db", dbPath, "--json"])
+    const plainPayload = JSON.parse(plain.out) as { meta: Record<string, any> }
+    expect(plainPayload.meta.cacheWriteReported).toBe(false)
+    const human = await captureRun(["meta", "ses_rich", "--db", dbPath])
+    expect(human.out).toContain("fan-out: 1 children")
   })
 })

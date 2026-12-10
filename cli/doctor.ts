@@ -33,6 +33,8 @@ export type ObserverState = {
   maxLines?: number
   excerpts?: boolean
   excerptExcludedProjects?: number
+  /** Cumulative pending-call evictions across processes (seeded at startup). */
+  pendingEvictions?: number
 }
 
 /** Head `truncated` marker: what the ring discarded and the caps it applied. */
@@ -165,6 +167,12 @@ export const doctor = async (options: { logPath?: string; dbPath?: string; now?:
       ok: pct < 90,
       detail: `%${pct} full (${(info.size / 1024).toFixed(0)}KB/${rows.length} lines; cap ${formatBytes(caps.maxBytes)}/${formatLines(caps.maxLines)} from ${caps.source}); binding ${binding}; ${span}; ${corrupt} unparseable line(s)${dropped}${observer}`,
     })
+    const pendingEvictions = typeof state?.pendingEvictions === "number" && Number.isFinite(state.pendingEvictions) && state.pendingEvictions > 0
+      ? state.pendingEvictions
+      : 0
+    if (pendingEvictions > 0) {
+      lines.push({ name: "pendingEvictions", ok: true, detail: `${pendingEvictions} pending call(s) evicted before their after-hook arrived (cumulative, observer-state.json)` })
+    }
   } catch (error) {
     lines.push({ name: "log", ok: false, detail: `unreadable: ${maskText(String(error).slice(0, 120))}` })
     lines.push({ name: "hook", ok: false, detail: "no log" })

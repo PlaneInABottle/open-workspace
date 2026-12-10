@@ -14,7 +14,7 @@ export const MAX_TEXT_CHARS = 500
 type Dict = Record<string, unknown>
 
 export type SidecarRecord = Dict & { sessionID?: unknown; messageID?: unknown }
-export type EnrichedRecord = SidecarRecord & { intent: string | null; taskRef: string | null; model: { id: string; provider: string } | null; logModel: string | null }
+export type EnrichedRecord = SidecarRecord & { intent: string | null; taskRef: string | null; model?: { id: string; provider: string } | null; logModel?: string | null }
 
 const modelOf = (data: Dict): { id: string; provider: string } | null => {
   const model = asDict(data.model)
@@ -725,6 +725,11 @@ export type SessionMeta = {
   maxContextTokens: number | null
   /** cacheRead / (input+cacheRead+cacheWrite) summed over tokened assistants. */
   cacheHitRate: number | null
+  /** False when no cache-write tokens were reported (provider does not
+   * report writes); the cache hit rate then has no write side. */
+  cacheWriteReported: boolean
+  /** Direct subagent children + ancestor depth (bounded parent walk). */
+  fanOut: { children: number; depth: number | null }
   /** session_v2 parent_id (spawn tree link); null when absent/no parent. */
   parentId: string | null
   /** session_v2 fork_session_id (fork source); null when absent/not a fork. */
@@ -735,7 +740,7 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
   const empty: SessionMeta = {
     sessionID: options.sessionID, title: null, directory: null, cost: null, costReported: true,
     tokens: null, additions: null, deletions: null, files: null, userTurns: 0, assistantTurns: 0, compactions: 0, lastWord: null, models: [],
-    avgContextTokens: null, maxContextTokens: null, cacheHitRate: null, parentId: null, forkSessionId: null,
+    avgContextTokens: null, maxContextTokens: null, cacheHitRate: null, cacheWriteReported: false, fanOut: { children: 0, depth: null }, parentId: null, forkSessionId: null,
   }
   try {
     const { Database } = await import("bun:sqlite")
@@ -757,6 +762,7 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
         additions: num(row.summary_additions), deletions: num(row.summary_deletions), files: num(row.summary_files),
       }
       meta.costReported = costReported(meta)
+      meta.cacheWriteReported = (meta.tokens?.cacheWrite ?? 0) > 0
       try {
         const counts = db.query("SELECT type, COUNT(*) AS n FROM session_message WHERE session_id = ? GROUP BY type").all(options.sessionID) as { type: unknown; n: unknown }[]
         for (const c of counts) {
@@ -778,6 +784,7 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
           const writeSum = typeof agg.writeSum === "number" ? agg.writeSum : 0
           const denom = inSum + readSum + writeSum
           meta.cacheHitRate = denom > 0 ? Number((readSum / denom).toFixed(4)) : null
+          if (typeof writeSum === "number" && writeSum > 0) meta.cacheWriteReported = true
         }
       } catch {
         // context aggregates are best-effort
@@ -824,6 +831,31 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
         }
       } catch {
         // parent/fork columns are best-effort (older/minimal stores lack them)
+      }
+      try {
+        const childRow = db.query("SELECT COUNT(*) AS n FROM session_v2 WHERE parent_id = ?").get(options.sessionID) as Dict | null
+        const childCount = typeof childRow?.n === "number" && Number.isFinite(childRow.n) ? childRow.n : 0
+        meta.fanOut = { children: childCount, depth: null }
+        if (meta.parentId === null) {
+          meta.fanOut.depth = 0
+        } else {
+          let cur: string | null = meta.parentId
+          let steps = 0
+          let ok = true
+          const seen = new Set<string>([options.sessionID])
+          while (cur !== null) {
+            if (seen.has(cur)) { ok = false; break }
+            seen.add(cur)
+            steps += 1
+            if (steps > 32) { ok = false; break }
+            const prow = db.query("SELECT parent_id AS p FROM session_v2 WHERE id = ?").get(cur) as Dict | null
+            if (prow === null) { ok = false; break }
+            cur = typeof prow.p === "string" && prow.p.length > 0 ? prow.p : null
+          }
+          meta.fanOut.depth = ok ? steps : null
+        }
+      } catch {
+        // fan-out is best-effort (older/minimal stores lack the graph columns)
       }
       return { meta, warning: null }
     } finally {
@@ -882,13 +914,14 @@ export const formatMeta = (meta: SessionMeta): string => {
     )
   }
   if (meta.tokens) out.push(`token: in=${meta.tokens.input} out=${meta.tokens.output} reason=${meta.tokens.reasoning} cache=${meta.tokens.cacheRead}/${meta.tokens.cacheWrite}`)
-  if (meta.cacheHitRate !== null) out.push(`cache: hit ${(meta.cacheHitRate * 100).toFixed(1)}%`)
+  if (meta.cacheHitRate !== null) out.push(`cache: hit ${(meta.cacheHitRate * 100).toFixed(1)}%${meta.cacheWriteReported ? "" : " (write unreported)"}`)
   if (meta.avgContextTokens !== null || meta.maxContextTokens !== null) out.push(`context: avg ${meta.avgContextTokens ?? "?"} tok, max ${meta.maxContextTokens ?? "?"} tok`)
   if (meta.additions !== null || meta.deletions !== null) out.push(`changes: +${meta.additions ?? "?"} -${meta.deletions ?? "?"} (${meta.files ?? "?"} files)`)
   out.push(`turns: ${meta.userTurns} user / ${meta.assistantTurns} assistant${meta.compactions > 0 ? ` / ${meta.compactions} compaction` : ""}`)
   if (meta.lastWord) out.push(`last word: ${meta.lastWord}`)
   if (meta.parentId) out.push(`parent: ${meta.parentId}`)
   if (meta.forkSessionId) out.push(`fork: ${meta.forkSessionId}`)
+  if (meta.fanOut.children > 0) out.push(`fan-out: ${meta.fanOut.children} children${meta.fanOut.depth !== null ? ` · depth ${meta.fanOut.depth}` : ""}`)
   if (meta.models.length > 0) out.push(`models: ${meta.models.join(", ")}`)
   return out.join("\n")
 }

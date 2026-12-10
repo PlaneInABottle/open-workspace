@@ -130,6 +130,24 @@ describe("doctor observer lines", () => {
     }
   })
 
+  test("pendingEvictions above zero adds its own line; zero adds none", async () => {
+    const root = await tempRoot()
+    try {
+      const log = join(root, "shell-events.jsonl")
+      await writeFile(log, JSON.stringify({ kind: "shell", command: "echo", timestamp: new Date().toISOString() }) + "\n", "utf8")
+      await writeFile(join(root, "observer-state.json"), JSON.stringify({ schema: 1, pid: 4242, startedAt: "2026-12-03T11:04:04.603Z", maxBytes: 209715200, maxLines: 200000, pendingEvictions: 7 }), "utf8")
+      const withPending = await doctor({ logPath: log, dbPath: join(root, "none.db") })
+      const pendingLine = withPending.find((l) => l.name === "pendingEvictions")
+      expect(pendingLine?.ok).toBe(true)
+      expect(pendingLine?.detail).toContain("7 pending call(s)")
+      await writeFile(join(root, "observer-state.json"), JSON.stringify({ schema: 1, pid: 4242, startedAt: "2026-12-03T11:04:04.603Z", maxBytes: 209715200, maxLines: 200000, pendingEvictions: 0 }), "utf8")
+      const without = await doctor({ logPath: log, dbPath: join(root, "none.db") })
+      expect(without.map((l) => l.name)).toEqual(["log", "hook", "ring", "db"])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("a newest record older than 24h fails the hook line (and only an injected clock decides)", async () => {
     const root = await tempRoot()
     try {

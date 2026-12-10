@@ -169,13 +169,35 @@ describe("digest metrics", () => {
     expect(d.metrics.outputChars).toBe(5)
     expect(d.metrics.inputBytes).toBe(2)
     expect(d.byModel).toEqual([{ model: "model-a", records: 2, failures: 1, sizedRecords: 1, outputBytes: 6, outputChars: 5, inputBytes: 2, tokensEst: 2, totalDurationMs: 150 }])
-    expect(d.coverage).toEqual({ firstTimestamp: "2026-10-01T10:00:00.000Z", lastTimestamp: "2026-10-01T12:00:00.000Z", droppedRecords: 1234, sizedCoverage: 0.3333 })
+    expect(d.coverage).toEqual({ firstTimestamp: "2026-10-01T10:00:00.000Z", lastTimestamp: "2026-10-01T12:00:00.000Z", droppedRecords: 1234, sizedCoverage: 0.3333, modelKnownRecords: 1, truncatedKnownRecords: 0 })
     expect(digestOf([]).byModel).toEqual([])
-    expect(digestOf([]).coverage).toEqual({ firstTimestamp: null, lastTimestamp: null, droppedRecords: 0, sizedCoverage: null })
+    expect(digestOf([]).coverage).toEqual({ firstTimestamp: null, lastTimestamp: null, droppedRecords: 0, sizedCoverage: null, modelKnownRecords: 0, truncatedKnownRecords: 0 })
     const delta = digestDelta(d, { schema: 1, metrics: {}, top: [], byModel: [{ model: "model-a", records: 1, failures: 0, sizedRecords: 1, outputBytes: 1, outputChars: 1, tokensEst: 1, totalDurationMs: 50 }] })
     expect(delta.byModel[0].records).toBe(1)
     expect(delta.byModel[0].outputBytes).toBe(5)
     expect(delta.byAgent[0].records).toBeNull()
+  })
+
+  test("coverage: sized-scoped model/truncated known counts + single human coverage line", async () => {
+    const rows = [
+      JSON.stringify({ timestamp: "2026-10-01T10:00:00.000Z", sessionID: "s", command: "a", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10, agent: "build", model: "model-a", outputBytes: 100, tokensEst: 25, truncated: true }),
+      JSON.stringify({ timestamp: "2026-10-01T10:01:00.000Z", sessionID: "s", command: "b", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10, agent: "build", outputBytes: 100, tokensEst: 25, truncated: false }),
+      JSON.stringify({ timestamp: "2026-10-01T10:02:00.000Z", sessionID: "s", command: "c", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10, model: "model-b", outputBytes: 100, tokensEst: 25 }),
+      JSON.stringify({ timestamp: "2026-10-01T10:03:00.000Z", sessionID: "s", command: "d", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10, model: "model-a", truncated: true }),
+      JSON.stringify({ timestamp: "2026-10-01T10:04:00.000Z", sessionID: "s", command: "e", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10, agent: "build" }),
+    ]
+    const d = digestOf(parseShellRows(rows.join("\n")))
+    expect(d.metrics.sizedRecords).toBe(3)
+    expect(d.coverage.modelKnownRecords).toBe(2)
+    expect(d.coverage.truncatedKnownRecords).toBe(2)
+    const dir = await mkdtemp(join(tmpdir(), "ow-digest-cov-"))
+    const path = join(dir, "shell-events.jsonl")
+    await writeFile(path, rows.join("\n"))
+    const human = await captureRun(["digest", "--log", path])
+    expect(human.code).toBe(0)
+    expect(human.out).toContain("coverage: sized 3/5 · truncated-known 2/3 · model-known 2/5 · dropped 0")
+    expect(human.out).toContain("models: (model-known 2/5)")
+    expect(human.out).toContain("agents: (agent-known 3/5)")
   })
 
   test("top: duration desc, then count desc, then command; capped at 10 with the repeats line fields", () => {
@@ -331,7 +353,7 @@ describe("digest CLI", () => {
       [["digest", "--baseline", badJson, "--log", path], 2, "invalid baseline JSON"],
       [["digest", "--log", "/nonexistent/shell-events.jsonl"], 1, "shell log unreadable"],
       [["digest", "--baseline", join(dir, "missing.json"), "--log", path], 1, "baseline unreadable"],
-      [["doctor", "--since", "1d"], 2, "ow: --since can only be used with sessions, show, reads, last, repeats, retries, digest"],
+      [["doctor", "--since", "1d"], 2, "ow: --since can only be used with sessions, show, reads, last, repeats, retries, digest, stats"],
     ]
     for (const [argv, code, marker] of cases) {
       const result = await captureRun(argv)
