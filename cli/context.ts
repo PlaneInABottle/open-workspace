@@ -13,7 +13,7 @@ import { createHash } from "node:crypto"
 
 import { Database } from "bun:sqlite"
 
-import { DEFAULT_DB_PATH, maskText, promptOf, cacheHitRateOf } from "./join"
+import { costReported, DEFAULT_DB_PATH, maskText, promptOf, cacheHitRateOf } from "./join"
 
 export const DEFAULT_LEVELS = [50_000, 100_000, 150_000, 200_000, 300_000, 400_000]
 
@@ -113,6 +113,12 @@ export type TodoSummary = { writes: number; openAtEnd: number; maxPendingAgeMs: 
  * cycles, or session_v2 is unavailable). */
 export type FanOut = { children: number; depth: number | null }
 
+/** Skill-load rollup over the whole session_part scan (session-wide, not
+ * the active window): tool parts named skill grouped by state.input.id;
+ * bytes is tool output text bytes (state.output + state.content texts);
+ * text never emitted. id is null when a part carried no input id. */
+export type SkillLoad = { id: string | null; count: number; bytes: number }
+
 export type SessionAnalysis = {
   sessionID: string
   agent: string | null
@@ -129,6 +135,14 @@ export type SessionAnalysis = {
     /** False when no assistant reported cache-write tokens (provider does
      * not report writes; the hit rate then has no write side). */
     cacheWriteReported: boolean
+    /** False when cost is exactly 0 beside real token usage (provider
+     * reports no price; same rule as meta.costReported). */
+    costReported: boolean
+    /** fixedPrefix.totalTokensEst x assistantRequests: the estimated
+     * fixed-prefix tokens carried across every tokened request. */
+    fixedPrefixCarriedTokens: number
+    /** fixedPrefixCarriedTokens / promptTokens; null when promptTokens is 0. */
+    fixedPrefixShareOfPrompt: number | null
     /** Reasoning parts scanned across session_part + inline fallback. */
     reasoningPartsScanned: number
     /** Scanned reasoning parts whose $.text was empty (native candidates). */
@@ -146,6 +160,11 @@ export type SessionAnalysis = {
   /** session_v2 parent/fork links (graph readiness); null when absent. */
   parentId: string | null
   forkSessionId: string | null
+  /** Seq in the SOURCE session of fork_boundary.messageID; null when not a
+   * fork or unresolved (unresolved forks add a notes entry). */
+  forkBoundarySeq: number | null
+  /** Session-wide skill tool-part rollup (see SkillLoad). */
+  skillLoads: SkillLoad[]
   /** Encoded reasoning blobs excluded from composition (see notes).
    * reasoningNativeSession is the whole session; reasoningNativeActive is
    * only the active window (after the last compaction's keepSeq).
@@ -263,6 +282,10 @@ export const analyzeSessionDetailed = (options: {
       "todos maxPendingAgeMs is approximate: identity is the exact todo content string (hashed internally, never emitted), age spans first-to-last open appearance across todowrite snapshots by part time, so reworded content resets the clock",
       "fanOut depth walks the session_v2 parent chain bounded at 32; it is null when the chain exceeds the bound, cycles, or session_v2 is unavailable",
       "series cost is per-request $.cost when present; no cache-write cost share is reported because the store carries no per-request cost breakdown by cache class",
+      "totals.fixedPrefixCarriedTokens = fixedPrefix.totalTokensEst x assistantRequests (tokened requests); totals.fixedPrefixShareOfPrompt = carried/promptTokens (null when promptTokens is 0); tokensEst stays an estimate (round(bytes/4))",
+      "totals.costReported is false when cost is exactly 0 beside real token usage (same rule as meta.costReported): the provider reported no price, so cost 0 is not a free run",
+      "skillLoads rolls up session_part tool parts named skill by state.input.id over the whole session (session-wide part scan, not the active window); bytes are tool output text bytes (state.output + state.content texts); skill text is never emitted",
+      "forkBoundarySeq is the seq in the source session of fork_boundary.messageID (null when not a fork or unresolved; unresolved forks say so here)"
     ]
     const idToSeq = new Map<string, number>()
     for (const m of msgs) if (typeof m.id === "string") idToSeq.set(m.id, m.seq)
@@ -309,6 +332,7 @@ export const analyzeSessionDetailed = (options: {
       }
     }
     const toolOverflow: ToolOverflow = { parts: 0, truncatedParts: 0, capHits: 0, outputPaths: 0 }
+    const skillMap = new Map<string | null, { id: string | null; count: number; bytes: number }>()
     let todoWrites = 0
     let todoOpenAtEnd: number | null = null
     const todoOpenSpan = new Map<string, { first: number; last: number }>()
@@ -341,10 +365,11 @@ export const analyzeSessionDetailed = (options: {
           p.time_created AS partTime,
           json_extract(p.data,'$.state.metadata.truncated') AS metaTrunc,
           json_extract(p.data,'$.state.metadata.outputPath') AS metaOutputPath,
-          CASE WHEN json_extract(p.data,'$.name') = 'todowrite' THEN json_extract(p.data,'$.state.input.todos') ELSE NULL END AS todosJson
+          CASE WHEN json_extract(p.data,'$.name') = 'todowrite' THEN json_extract(p.data,'$.state.input.todos') ELSE NULL END AS todosJson,
+          CASE WHEN json_extract(p.data,'$.name') = 'skill' THEN json_extract(p.data,'$.state.input.id') ELSE NULL END AS skillId
         FROM session_part p JOIN session_message m ON m.id = p.message_id
         WHERE p.session_id = ? ORDER BY m.seq ASC, p.ordinal ASC`).all(options.sessionID) as {
-        seq: number; ptype: unknown; textLen: unknown; textBytes: unknown; outLen: unknown; outBytes: unknown; contentLen: unknown; contentBytes: unknown; nativeBytes: unknown; nativeChars: unknown; toolName: unknown; partTime: unknown; metaTrunc: unknown; metaOutputPath: unknown; todosJson: unknown
+        seq: number; ptype: unknown; textLen: unknown; textBytes: unknown; outLen: unknown; outBytes: unknown; contentLen: unknown; contentBytes: unknown; nativeBytes: unknown; nativeChars: unknown; toolName: unknown; partTime: unknown; metaTrunc: unknown; metaOutputPath: unknown; todosJson: unknown; skillId: unknown
       }[]
       partRows = rows.length
       for (const r of rows) {
@@ -367,6 +392,13 @@ export const analyzeSessionDetailed = (options: {
           if (r.metaTrunc === true || r.metaTrunc === 1) toolOverflow.truncatedParts += 1
           if (typeof r.metaOutputPath === "string" && r.metaOutputPath.length > 0) toolOverflow.outputPaths += 1
           if (toolBytes > 51200) toolOverflow.capHits += 1
+          if (r.toolName === "skill") {
+            const skillKey = typeof r.skillId === "string" && r.skillId.length > 0 ? maskText(r.skillId) : null
+            const cur = skillMap.get(skillKey) ?? { id: skillKey, count: 0, bytes: 0 }
+            cur.count += 1
+            cur.bytes += toolBytes
+            skillMap.set(skillKey, cur)
+          }
           push(r.seq, "tool", toolBytes, toolChars, typeof r.toolName === "string" && r.toolName ? maskText(r.toolName) : "unknown")
           if (r.toolName === "todowrite") {
             todoWrites += 1
@@ -580,6 +612,7 @@ export const analyzeSessionDetailed = (options: {
     let cost: number | null = null
     let parentId: string | null = null
     let forkSessionId: string | null = null
+    let forkBoundarySeq: number | null = null
     try {
       const row = db.query("SELECT cost FROM session_v2 WHERE id = ?").get(options.sessionID) as { cost: unknown } | null
       if (row && typeof row.cost === "number" && Number.isFinite(row.cost)) cost = row.cost
@@ -594,6 +627,25 @@ export const analyzeSessionDetailed = (options: {
       }
     } catch {
       // parent/fork columns are best-effort (older/minimal stores lack them)
+    }
+    try {
+      const brow = db.query("SELECT fork_boundary AS fb FROM session_v2 WHERE id = ?").get(options.sessionID) as { fb: unknown } | null
+      if (brow && typeof brow.fb === "string" && brow.fb.length > 0) {
+        let boundaryID: string | null = null
+        try {
+          const parsed = typeof brow.fb === "string" ? JSON.parse(brow.fb) as unknown : null
+          const dict = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null
+          if (dict && typeof dict.messageID === "string" && dict.messageID.length > 0) boundaryID = dict.messageID
+        } catch {
+          boundaryID = null
+        }
+        const sourceID = forkSessionId ?? options.sessionID
+        const srow = boundaryID !== null ? db.query("SELECT seq AS seq FROM session_message WHERE session_id = ? AND id = ?").get(sourceID, boundaryID) as { seq: unknown } | null : null
+        if (srow && typeof srow.seq === "number" && Number.isFinite(srow.seq)) forkBoundarySeq = srow.seq
+        else notes.push("fork boundary unresolved: messageID not found in source session; forkBoundarySeq unavailable")
+      }
+    } catch {
+      // fork_boundary column is best-effort (older/minimal stores lack it)
     }
     const fanOut: FanOut = { children: 0, depth: null }
     try {
@@ -791,6 +843,14 @@ export const analyzeSessionDetailed = (options: {
       .sort((a, b) => b.bytes - a.bytes || a.tool.localeCompare(b.tool))
       .slice(0, 10)
 
+    const skillLoads: SkillLoad[] = [...skillMap.values()].sort((a, b) => b.count - a.count || b.bytes - a.bytes || ((a.id ?? "") < (b.id ?? "") ? -1 : (a.id ?? "") > (b.id ?? "") ? 1 : 0))
+    const inputTokensTotal = tokened.reduce((s, a) => s + (a.input ?? 0), 0)
+    const outputTokensTotal = tokened.reduce((s, a) => s + (a.output ?? 0), 0)
+    const reasoningTokensTotal = tokened.reduce((s, a) => s + (a.reasoning ?? 0), 0)
+    const totalsCostReported = costReported({ cost, tokens: { input: inputTokensTotal, output: outputTokensTotal, reasoning: reasoningTokensTotal, cacheRead: cacheReadTotal, cacheWrite: cacheWriteTotal } })
+    const fixedPrefixCarriedTokens = fixedPrefix.totalTokensEst * tokened.length
+    const fixedPrefixShareOfPrompt = promptTokens > 0 ? round4(fixedPrefixCarriedTokens / promptTokens) : null
+
     const analysis: SessionAnalysis = {
       sessionID: options.sessionID,
       agent,
@@ -798,13 +858,16 @@ export const analyzeSessionDetailed = (options: {
       totals: {
         assistantRequests: tokened.length,
         promptTokens,
-        outputTokens: tokened.reduce((s, a) => s + (a.output ?? 0), 0),
-        reasoningTokens: tokened.reduce((s, a) => s + (a.reasoning ?? 0), 0),
+        outputTokens: outputTokensTotal,
+        reasoningTokens: reasoningTokensTotal,
         cacheRead: cacheReadTotal,
         cacheWrite: cacheWriteTotal,
         cost,
         cacheHitRate: promptTokens > 0 ? round4(cacheReadTotal / promptTokens) : null,
         cacheWriteReported,
+        costReported: totalsCostReported,
+        fixedPrefixCarriedTokens,
+        fixedPrefixShareOfPrompt,
         reasoningPartsScanned,
         reasoningEmptyTextParts,
         latency,
@@ -826,6 +889,8 @@ export const analyzeSessionDetailed = (options: {
       warnings: [...new Set(warnings)],
       parentId,
       forkSessionId,
+      forkBoundarySeq,
+      skillLoads,
       reasoningNative: reasoningNativeSession,
       reasoningNativeSession,
       reasoningNativeActive,
@@ -866,6 +931,8 @@ export const toContextJson = (analysis: SessionAnalysis, generatedAt: string): R
     models: analysis.models,
     parentId: analysis.parentId,
     forkSessionId: analysis.forkSessionId,
+    forkBoundarySeq: analysis.forkBoundarySeq ?? null,
+    skillLoads: analysis.skillLoads ?? [],
     reasoningNativeSession: analysis.reasoningNativeSession,
     reasoningNativeActive: analysis.reasoningNativeActive,
     reasoningNative: analysis.reasoningNative,
@@ -898,10 +965,16 @@ export const formatContext = (analysis: SessionAnalysis): string => {
     `context: ${analysis.sessionID} · ${t.assistantRequests} requests · prompt ${t.promptTokens} tok · cache write ${t.cacheWrite} tok${t.cacheHitRate !== null ? ` · cache hit ${pct(t.cacheHitRate)}${writeNote}` : writeNote}`,
     `active: from seq ${analysis.active.fromSeq} · level ${tokText(analysis.active.levelTokens)}${analysis.agent ? ` · agent ${analysis.agent}` : ""}${analysis.models.length > 0 ? ` · models ${analysis.models.join(", ")}` : ""}${analysis.parentId ? ` · parent ${analysis.parentId}` : ""}${analysis.forkSessionId ? ` · fork ${analysis.forkSessionId}` : ""}${analysis.fanOut.children > 0 ? ` · fan-out ${analysis.fanOut.children} children` : ""}`,
   ]
+  if (t.costReported === false) lines.push("cost: not reported")
+  if (analysis.forkBoundarySeq !== null && analysis.forkBoundarySeq !== undefined) lines.push("fork boundary: seq " + analysis.forkBoundarySeq + " in source " + (analysis.forkSessionId ?? "?"))
+  if ((analysis.skillLoads?.length ?? 0) > 0) {
+    const skillTotal = (analysis.skillLoads ?? []).reduce((s, x) => s + x.count, 0)
+    lines.push("skill loads: " + skillTotal + " parts across " + analysis.skillLoads.length + " skills (session-wide)")
+  }
   if (analysis.fixedPrefix.entries.length > 0) {
     const fp = analysis.fixedPrefix
     const top = fp.entries.slice(0, 3).map((e) => `${e.key.replace(/^core\//, "")} ${fmtK(e.chars)}`).join(", ")
-    lines.push(`fixed prefix: ${fmtK(fp.totalChars)} char (~${fmtK(fp.totalTokensEst)} tok) — ${top}${fp.changedMidSession ? " (changed mid-session)" : ""}`)
+    lines.push(`fixed prefix: ${fmtK(fp.totalChars)} char (~${fmtK(fp.totalTokensEst)} tok) — ${top}${fp.changedMidSession ? " (changed mid-session)" : ""}${t.fixedPrefixShareOfPrompt !== null && t.fixedPrefixShareOfPrompt !== undefined ? " · carried ~" + fmtK(t.fixedPrefixCarriedTokens ?? 0) + " tok (" + pct(t.fixedPrefixShareOfPrompt) + " of prompt)" : ""}`)
   }
   if (t.latency.requests > 0) {
     lines.push(`latency: ttft med ${msText(t.latency.ttftMsMed)} · ttft p90 ${msText(t.latency.ttftMsP90)} · stream med ${msText(t.latency.streamMsMed)} · total med ${msText(t.latency.totalMsMed)} (${t.latency.requests} requests)`)

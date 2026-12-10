@@ -53,7 +53,7 @@ import {
 import { buildTree, formatTree, loadTreeRecords, treeIds } from "./tree"
 import { analyzeSessionDetailed, formatContext, parseLevels, toContextJson } from "./context"
 import { buildCompare, formatCompare } from "./compare"
-import { formatStats, statsOf, toStatsJson } from "./stats"
+import { formatStats, parseStatsBaseline, readStatsBaselineFile, statsBaselineDelta, statsOf, toStatsJson } from "./stats"
 
 export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "digest", "context", "compare", "stats", "version"] as const
 export type Command = (typeof COMMANDS)[number]
@@ -190,9 +190,10 @@ export const VERB_HELP: Record<string, string[]> = {
   ],
   stats: [
     "DB only: one scan of assistant messages grouped by day (UTC) with per-model and per-agent buckets inside each day row",
-    "flags: --since 30m|3h|1d|1w (window on message time_created), --db <path>, --json",
+    "flags: --since 30m|3h|1d|1w (window on message time_created), --db <path>, --json, --baseline <file> (previous stats --json; prints total + byModel deltas)",
     "requests counts every assistant row in the window; token sums cover tokened rows only; model/agent are per-request from message data",
-    "exits: 0 ok, 1 unreadable store, 2 usage",
+    "--baseline compares the same schema; a field it lacks reads 'absent', never 0; schema mismatch exits 2",
+    "exits: 0 ok, 1 unreadable store or baseline file, 2 usage",
     "example: ow stats --since 7d --json",
   ],
   version: [
@@ -323,7 +324,7 @@ export const toSessionsJson = (
   window: SinceWindow | null = null,
   coverage: ReturnType<typeof logCoverage> = null,
   warnings: string[] = [],
-) => ({ sessions, window, coverage, warnings })
+) => ({ schema: 1, sessions, window, coverage, warnings })
 export const toShowJson = (
   sessionID: string,
   warnings: string[],
@@ -670,7 +671,7 @@ export const run = async (argv: string[]): Promise<number> => {
   // aggregates over assistant messages in an optional --since window.
   if (command === "stats") {
     for (const key of Object.keys(flags)) {
-      if (!["--since", "--db", "--json"].includes(key)) {
+      if (!["--since", "--db", "--json", "--baseline"].includes(key)) {
         console.error(`ow: ${maskText(key)} cannot be used with stats`)
         return 2
       }
@@ -685,12 +686,27 @@ export const run = async (argv: string[]): Promise<number> => {
     const window = sinceWindow(sinceRaw, sinceMs, now)
     if (window !== null) warn(windowNotice(window))
     const result = statsOf({ dbPath, sinceMs, now })
+    const baselinePath = flag(flags, "--baseline")
+    let baselineRecord: Record<string, unknown> | null = null
+    if (baselinePath !== undefined) {
+      const baselineText = await readStatsBaselineFile(baselinePath)
+      if (baselineText === null) {
+        console.error(`ow: baseline unreadable (store: ${baselineLabel(baselinePath)})`)
+        return 1
+      }
+      baselineRecord = parseStatsBaseline(baselineText)
+      if (baselineRecord === null) {
+        console.error(`ow: invalid baseline JSON: ${baselineLabel(baselinePath)} (a stats --json object expected)`)
+        return 2
+      }
+    }
     if (result.ok === false) {
       console.error(`ow: stats unreadable: ${maskText(result.reason ?? "unknown error")} (store: ${maskText(dbPath)})`)
       return 1
     }
-    if (json) console.log(JSON.stringify(toStatsJson(result, window)))
-    else console.log(formatStats(result, window))
+    const baseline = baselineRecord === null || baselinePath === undefined ? null : { path: baselineLabel(baselinePath), delta: statsBaselineDelta(result, baselineRecord) }
+    if (json) console.log(JSON.stringify(toStatsJson(result, window, baseline)))
+    else console.log(formatStats(result, window, baseline))
     return 0
   }
 
@@ -752,7 +768,7 @@ export const run = async (argv: string[]): Promise<number> => {
     const result = await sessionMeta({ dbPath, sessionID: sid })
     if (result.warning) warn(`warn: ${result.warning}`)
     if (!result.meta) return 1
-    console.log(json ? JSON.stringify({ meta: result.meta, warning: result.warning }) : formatMeta(result.meta))
+    console.log(json ? JSON.stringify({ schema: 1, meta: result.meta, warning: result.warning }) : formatMeta(result.meta))
     return 0
   }
 
@@ -816,7 +832,7 @@ export const run = async (argv: string[]): Promise<number> => {
   if (command === "reads") {
     const stats = readDigest(merged)
     if (json) {
-      console.log(JSON.stringify({ session: sid, reads: stats, window, warnings }))
+      console.log(JSON.stringify({ schema: 1, session: sid, reads: stats, window, warnings }))
     } else {
       const text = formatReads(stats)
       if (text.length > 0) console.log(text)

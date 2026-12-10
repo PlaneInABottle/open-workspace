@@ -561,6 +561,21 @@ export type SessionInfo = {
   first: string | null
   last: string | null
   workdir: string | null
+  /** session_v2 graph links (null when absent/no DB row). */
+  parentId: string | null
+  forkSessionId: string | null
+  /** session_v2 title (masked); null when absent. */
+  title: string | null
+  /** session_v2 directory (masked); null when absent. Distinct from the
+   * log-carried workdir above (the stored directory is authoritative). */
+  directory: string | null
+  /** session_v2 idle_outcome (succeeded/failed/interrupted); null when the
+   * session has not gone idle or the store carries none. */
+  idleOutcome: string | null
+  cost: number | null
+  /** False when cost 0 beside real tokens (provider reports no price). */
+  costReported: boolean
+  tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | null
 }
 
 export const listSessions = async (options: {
@@ -583,7 +598,7 @@ export const listSessions = async (options: {
     options.warnings?.push(`shell log unreadable (${maskText(logPath)}): ${maskText(String(error).slice(0, 160))}`)
     return []
   }
-  const by = new Map<string, { commands: number; fileEdits: number; fails: number; first: string | null; last: string | null; workdir: string | null }>()
+  const by = new Map<string, { commands: number; fileEdits: number; fails: number; first: string | null; last: string | null; workdir: string | null; parentId: string | null; forkSessionId: string | null; title: string | null; directory: string | null; idleOutcome: string | null; cost: number | null; costReported: boolean; tokens: SessionInfo["tokens"] }>()
   let invalid = 0
   for (const line of text.split("\n")) {
     const trimmed = line.trim()
@@ -609,7 +624,7 @@ export const listSessions = async (options: {
     if (options.sinceMs && (!ts || Date.parse(ts) < now - options.sinceMs)) continue
     if (options.dir && typeof record.workdir === "string" && !record.workdir.startsWith(options.dir)) continue
     if (options.dir && typeof record.workdir !== "string" && record.kind === "file-edit") continue
-    const entry = by.get(record.sessionID) ?? { commands: 0, fileEdits: 0, fails: 0, first: null, last: null, workdir: null }
+    const entry = by.get(record.sessionID) ?? { commands: 0, fileEdits: 0, fails: 0, first: null, last: null, workdir: null, parentId: null, forkSessionId: null, title: null, directory: null, idleOutcome: null, cost: null, costReported: true, tokens: null }
     if (record.kind === "file-edit") entry.fileEdits += 1
     else entry.commands += 1
     if (record.outcome === "failure" || record.outcome === "error") entry.fails += 1
@@ -619,33 +634,58 @@ export const listSessions = async (options: {
     by.set(record.sessionID, entry)
   }
   if (invalid > 0) options.warnings?.push(unrenderableWarning(invalid))
-  // Stored directories fill sidecar gaps (tool-call rows carry no workdir).
-  const missing = [...by.entries()].filter(([, info]) => !info.workdir).map(([id]) => id)
-  if (missing.length > 0) {
+  // One batched session_v2 read (100 ids per query, never N+1) fills stored
+  // directories (tool-call rows carry no workdir) and the additive summary
+  // the --json export carries. Columns are picked from PRAGMA so minimal
+  // stores without the newer columns degrade to nulls, not failures.
+  const ids = [...by.keys()]
+  if (ids.length > 0) {
     try {
       const db = new Database(options.dbPath ?? DEFAULT_DB_PATH, { readonly: true })
       try {
-        for (let i = 0; i < missing.length; i += 100) {
-          const batch = missing.slice(i, i + 100)
+        const wanted = ["directory", "parent_id", "fork_session_id", "title", "idle_outcome", "cost", "tokens_input", "tokens_output", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write"]
+        const present = new Set((db.query("PRAGMA table_info(session_v2)").all() as { name: unknown }[]).flatMap((r) => (typeof r.name === "string" ? [r.name] : [])))
+        const selected = wanted.filter((c) => present.has(c))
+        const selectList = ["id", ...selected].join(", ")
+        const numOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null)
+        for (let i = 0; i < ids.length; i += 100) {
+          const batch = ids.slice(i, i + 100)
           const placeholders = batch.map(() => "?").join(",")
-          const rows = db.query(`SELECT id, directory FROM session_v2 WHERE id IN (${placeholders}) LIMIT 100`).all(...batch) as { id: unknown; directory: unknown }[]
+          const rows = db.query("SELECT " + selectList + " FROM session_v2 WHERE id IN (" + placeholders + ") LIMIT 100").all(...batch) as Record<string, unknown>[]
           for (const row of rows) {
-            if (typeof row.id !== "string" || typeof row.directory !== "string" || row.directory.length === 0) continue
+            if (typeof row.id !== "string") continue
             const entry = by.get(row.id)
-            if (entry && !entry.workdir) entry.workdir = row.directory
+            if (!entry) continue
+            if (typeof row.directory === "string" && row.directory.length > 0) {
+              if (!entry.workdir) entry.workdir = row.directory
+              entry.directory = row.directory
+            }
+            if (typeof row.parent_id === "string" && row.parent_id.length > 0) entry.parentId = row.parent_id
+            if (typeof row.fork_session_id === "string" && row.fork_session_id.length > 0) entry.forkSessionId = row.fork_session_id
+            if (typeof row.title === "string" && row.title.length > 0) entry.title = row.title
+            if (typeof row.idle_outcome === "string" && row.idle_outcome.length > 0) entry.idleOutcome = row.idle_outcome
+            entry.cost = numOrNull(row.cost)
+            if (selected.some((c) => c.startsWith("tokens_"))) {
+              entry.tokens = {
+                input: numOrNull(row.tokens_input) ?? 0, output: numOrNull(row.tokens_output) ?? 0,
+                reasoning: numOrNull(row.tokens_reasoning) ?? 0, cacheRead: numOrNull(row.tokens_cache_read) ?? 0,
+                cacheWrite: numOrNull(row.tokens_cache_write) ?? 0,
+              }
+            }
+            entry.costReported = costReported({ cost: entry.cost, tokens: entry.tokens })
           }
         }
       } finally {
         db.close()
       }
     } catch {
-      // directories are best-effort; rows render without them
+      // the stored summary is best-effort; rows render without it
     }
   }
   return [...by.entries()]
     .map(([sessionID, info]) => ({ sessionID, ...info }))
     .filter((entry) => !options.dir || (typeof entry.workdir === "string" && entry.workdir.startsWith(options.dir)))
-    .map((entry) => ({ ...entry, workdir: entry.workdir === null ? null : maskText(entry.workdir) }))
+    .map((entry) => ({ ...entry, workdir: entry.workdir === null ? null : maskText(entry.workdir), directory: entry.directory === null ? null : maskText(entry.directory), title: entry.title === null ? null : maskText(entry.title) }))
     .sort((a, b) => (b.last ?? "").localeCompare(a.last ?? ""))
 }
 
@@ -655,10 +695,20 @@ export type ReadStat = {
   reads: number
   agents: string[]
   ranges: string[]
+  /** Records carrying outputBytes (the sized denominator). */
+  sizedRuns: number
+  /** Sum of outputBytes over sized records; null when sizedRuns is 0
+   * (unknown is never a fabricated 0; sizedRuns carries the distinction). */
+  outputBytes: number | null
+  /** Sum of tokensEst (estimate, bytes/4 at the producer) over sized
+   * records; null when no sized record carried one. */
+  tokensEst: number | null
+  /** Sum of recorded durationMs over timed records; null when none timed. */
+  durationMs: number | null
 }
 
 export const readDigest = (records: EnrichedRecord[]): ReadStat[] => {
-  const by = new Map<string, { reads: number; agents: Set<string>; ranges: Set<string> }>()
+  const by = new Map<string, { reads: number; agents: Set<string>; ranges: Set<string>; sizedRuns: number; outputBytes: number; tokensEst: number; tokensSeen: boolean; durationMs: number; timedRuns: number }>()
   for (const record of records) {
     if (record.kind !== "tool-call" || record.tool !== "read") continue
     let path: string | null = null
@@ -678,15 +728,24 @@ export const readDigest = (records: EnrichedRecord[]): ReadStat[] => {
       }
     }
     if (!path) continue
-    const entry = by.get(path) ?? { reads: 0, agents: new Set<string>(), ranges: new Set<string>() }
+    const entry = by.get(path) ?? { reads: 0, agents: new Set<string>(), ranges: new Set<string>(), sizedRuns: 0, outputBytes: 0, tokensEst: 0, tokensSeen: false, durationMs: 0, timedRuns: 0 }
     entry.reads += 1
     const agent = agentOf(record)
     if (agent) entry.agents.add(agent)
     if (range) entry.ranges.add(range)
+    const sizedBytes = sizeOf(record, "outputBytes")
+    if (sizedBytes !== null) {
+      entry.sizedRuns += 1
+      entry.outputBytes += sizedBytes
+      const sizedTokens = sizeOf(record, "tokensEst")
+      if (sizedTokens !== null) { entry.tokensEst += sizedTokens; entry.tokensSeen = true }
+    }
+    const duration = durationOf(record)
+    if (duration !== null) { entry.durationMs += duration; entry.timedRuns += 1 }
     by.set(path, entry)
   }
   return [...by.entries()]
-    .map(([path, info]) => ({ path: maskText(path), reads: info.reads, agents: [...info.agents], ranges: [...info.ranges].slice(0, 5) }))
+    .map(([path, info]) => ({ path: maskText(path), reads: info.reads, agents: [...info.agents], ranges: [...info.ranges].slice(0, 5), sizedRuns: info.sizedRuns, outputBytes: info.sizedRuns > 0 ? info.outputBytes : null, tokensEst: info.sizedRuns > 0 && info.tokensSeen ? info.tokensEst : null, durationMs: info.timedRuns > 0 ? info.durationMs : null }))
     .sort((a, b) => b.reads - a.reads)
 }
 
@@ -734,13 +793,27 @@ export type SessionMeta = {
   parentId: string | null
   /** session_v2 fork_session_id (fork source); null when absent/not a fork. */
   forkSessionId: string | null
+  /** session_v2 idle_outcome (succeeded/failed/interrupted); null when the
+   * session has not gone idle. The sibling time_busy/time_idle columns are
+   * epoch-ms timestamps of the LAST busy/idle transition (overwritten per
+   * turn, verified live), not accumulated durations, so no busy/idle
+   * duration is emitted: a total cannot be derived from them honestly. */
+  idleOutcome: string | null
+  /** session_v2 agent column (the session agent itself, as opposed to the
+   * last assistant message agent); null when absent. */
+  sessionAgent: string | null
+  /** session_v2 model column parsed to its model id; null when absent. */
+  sessionModel: string | null
+  /** Seq in the SOURCE session of the fork boundary message
+   * (fork_boundary.messageID); null when not a fork or unresolved. */
+  forkBoundarySeq: number | null
 }
 
 export const sessionMeta = async (options: { dbPath?: string; sessionID: string }): Promise<{ meta: SessionMeta | null; warning: string | null }> => {
   const empty: SessionMeta = {
     sessionID: options.sessionID, title: null, directory: null, cost: null, costReported: true,
     tokens: null, additions: null, deletions: null, files: null, userTurns: 0, assistantTurns: 0, compactions: 0, lastWord: null, models: [],
-    avgContextTokens: null, maxContextTokens: null, cacheHitRate: null, cacheWriteReported: false, fanOut: { children: 0, depth: null }, parentId: null, forkSessionId: null,
+    avgContextTokens: null, maxContextTokens: null, cacheHitRate: null, cacheWriteReported: false, fanOut: { children: 0, depth: null }, parentId: null, forkSessionId: null, idleOutcome: null, sessionAgent: null, sessionModel: null, forkBoundarySeq: null,
   }
   try {
     const { Database } = await import("bun:sqlite")
@@ -762,6 +835,7 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
         additions: num(row.summary_additions), deletions: num(row.summary_deletions), files: num(row.summary_files),
       }
       meta.costReported = costReported(meta)
+      let forkNote: string | null = null
       meta.cacheWriteReported = (meta.tokens?.cacheWrite ?? 0) > 0
       try {
         const counts = db.query("SELECT type, COUNT(*) AS n FROM session_message WHERE session_id = ? GROUP BY type").all(options.sessionID) as { type: unknown; n: unknown }[]
@@ -833,6 +907,42 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
         // parent/fork columns are best-effort (older/minimal stores lack them)
       }
       try {
+        const extraCols = (db.query("PRAGMA table_info(session_v2)").all() as { name: unknown }[]).flatMap((r) => (typeof r.name === "string" ? [r.name] : []))
+        const wanted = ["agent", "model", "idle_outcome", "fork_boundary"].filter((c) => extraCols.includes(c))
+        if (wanted.length > 0) {
+          const extra = db.query("SELECT " + wanted.join(", ") + " FROM session_v2 WHERE id = ?").get(options.sessionID) as Dict | null
+          if (extra) {
+            if (typeof extra.agent === "string" && extra.agent.length > 0) meta.sessionAgent = maskText(extra.agent)
+            if (typeof extra.idle_outcome === "string" && extra.idle_outcome.length > 0) meta.idleOutcome = maskText(extra.idle_outcome)
+            if (typeof extra.model === "string" && extra.model.length > 0) {
+              let modelId: string | null = null
+              try {
+                const parsed = asDict(JSON.parse(extra.model) as unknown)
+                if (parsed && typeof parsed.id === "string" && parsed.id.length > 0) modelId = parsed.id
+              } catch {
+                modelId = extra.model
+              }
+              meta.sessionModel = modelId !== null && modelId.length > 0 ? maskText(modelId) : maskText(extra.model)
+            }
+            if (typeof extra.fork_boundary === "string" && extra.fork_boundary.length > 0) {
+              let boundaryID: string | null = null
+              try {
+                const parsed = asDict(JSON.parse(extra.fork_boundary) as unknown)
+                if (parsed && typeof parsed.messageID === "string" && parsed.messageID.length > 0) boundaryID = parsed.messageID
+              } catch {
+                boundaryID = null
+              }
+              const sourceID = meta.forkSessionId ?? options.sessionID
+              const seqRow = boundaryID !== null ? db.query("SELECT seq AS seq FROM session_message WHERE session_id = ? AND id = ?").get(sourceID, boundaryID) as Dict | null : null
+              if (seqRow && typeof seqRow.seq === "number" && Number.isFinite(seqRow.seq)) meta.forkBoundarySeq = seqRow.seq
+              else forkNote = "fork boundary unresolved: messageID not found in source session; forkBoundarySeq unavailable"
+            }
+          }
+        }
+      } catch {
+        // agent/model/outcome/fork-boundary columns are best-effort (older/minimal stores lack them)
+      }
+      try {
         const childRow = db.query("SELECT COUNT(*) AS n FROM session_v2 WHERE parent_id = ?").get(options.sessionID) as Dict | null
         const childCount = typeof childRow?.n === "number" && Number.isFinite(childRow.n) ? childRow.n : 0
         meta.fanOut = { children: childCount, depth: null }
@@ -857,7 +967,7 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
       } catch {
         // fan-out is best-effort (older/minimal stores lack the graph columns)
       }
-      return { meta, warning: null }
+      return { meta, warning: forkNote }
     } finally {
       db.close()
     }
@@ -918,9 +1028,12 @@ export const formatMeta = (meta: SessionMeta): string => {
   if (meta.avgContextTokens !== null || meta.maxContextTokens !== null) out.push(`context: avg ${meta.avgContextTokens ?? "?"} tok, max ${meta.maxContextTokens ?? "?"} tok`)
   if (meta.additions !== null || meta.deletions !== null) out.push(`changes: +${meta.additions ?? "?"} -${meta.deletions ?? "?"} (${meta.files ?? "?"} files)`)
   out.push(`turns: ${meta.userTurns} user / ${meta.assistantTurns} assistant${meta.compactions > 0 ? ` / ${meta.compactions} compaction` : ""}`)
+  if (meta.idleOutcome) out.push(`outcome: ${meta.idleOutcome}`)
+  if (meta.sessionAgent) out.push(`agent: ${meta.sessionAgent}`)
+  if (meta.sessionModel) out.push(`session model: ${meta.sessionModel}`)
   if (meta.lastWord) out.push(`last word: ${meta.lastWord}`)
   if (meta.parentId) out.push(`parent: ${meta.parentId}`)
-  if (meta.forkSessionId) out.push(`fork: ${meta.forkSessionId}`)
+  if (meta.forkSessionId) out.push(`fork: ${meta.forkSessionId}${meta.forkBoundarySeq !== null && meta.forkBoundarySeq !== undefined ? " · boundary seq " + meta.forkBoundarySeq : ""}`)
   if (meta.fanOut.children > 0) out.push(`fan-out: ${meta.fanOut.children} children${meta.fanOut.depth !== null ? ` · depth ${meta.fanOut.depth}` : ""}`)
   if (meta.models.length > 0) out.push(`models: ${meta.models.join(", ")}`)
   return out.join("\n")
@@ -928,7 +1041,7 @@ export const formatMeta = (meta: SessionMeta): string => {
 
 export const formatReads = (stats: ReadStat[]): string =>
   stats
-    .map((s) => `${s.reads}x ${s.path}${s.agents.length > 0 ? ` (${s.agents.join("+")})` : ""}${s.ranges.length > 0 ? ` [lines: ${s.ranges.join(", ")}]` : ""}`)
+    .map((s) => `${s.reads}x ${s.path}${s.agents.length > 0 ? ` (${s.agents.join("+")})` : ""}${s.ranges.length > 0 ? ` [lines: ${s.ranges.join(", ")}]` : ""}${s.sizedRuns > 0 && s.tokensEst !== null ? " · ~" + s.tokensEst + " tok" : ""}`)
     .join("\n")
 
 export const formatSessions = (sessions: SessionInfo[]): string => {

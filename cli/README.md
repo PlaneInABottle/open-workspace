@@ -122,6 +122,8 @@ The sidecar record carries `messageID` (null for old rows), which keys into Open
 ./ow compare <sessionA> <sessionB>
 # day/model/agent totals over assistant messages (DB only, --since window)
 ./ow stats [--since 7d] [--json]
+# weekly loop: compare against last week's stats JSON (absent stays absent)
+./ow stats --since 7d --baseline <state>/stats/2026-11-26.json
 ./ow reads <sessionID> [--since 1d]
 # machine output (stable English keys) for show/meta/sessions/reads
 ./ow show <sessionID> --json
@@ -169,6 +171,14 @@ as a stderr line `log starts at <ISO>; older records were pruned by the ring cap
 `warnings: []` array. A non-empty array accompanies exit 1 when the shell log
 cannot be read (an unreadable intent DB remains a warning only: shell records
 still render with `intent: null`).
+
+`sessions --json` rows also carry the stored session_v2 summary
+(`parentId`, `forkSessionId`, `title`, `directory`, `idleOutcome`, `cost`,
+`costReported`, `tokens{input,output,reasoning,cacheRead,cacheWrite}`) from
+one batched read (100 ids per query, columns picked by PRAGMA so minimal
+stores degrade to nulls): a single export feeds graph joins without
+per-session meta calls. The `meta`/`sessions`/`reads` JSON roots carry
+additive `schema: 1`.
 
 ## Repeats and retries (shell log only)
 
@@ -247,13 +257,13 @@ how the prompt context grew request by request. Per-request prompt tokens
 are `input + cache.read + cache.write` (Q1); assistants without a token
 input are excluded from every request count and level, never counted as 0.
 The `--json` envelope (schema 1) is `{schema, sessionID, generatedAt, agent,
-models[], parentId, forkSessionId, reasoningNativeSession{bytes,chars,parts},
+models[], parentId, forkSessionId, forkBoundarySeq, skillLoads[{id,count,bytes}], reasoningNativeSession{bytes,chars,parts},
 reasoningNativeActive{bytes,chars,parts}, reasoningNative{bytes,chars,parts} (legacy alias of the session scope),
 fixedPrefix{entries[{key,chars,bytes,tokensEst}],totalChars,totalBytes,totalTokensEst,changedMidSession},
 todos{writes,openAtEnd,maxPendingAgeMs}, fanOut{children,depth},
 syntheticPrefixes[{hash,count,bytes}],
 totals{assistantRequests,promptTokens,outputTokens,reasoningTokens,
-cacheRead,cacheWrite,cost,cacheHitRate,cacheWriteReported,reasoningPartsScanned,reasoningEmptyTextParts,
+cacheRead,cacheWrite,cost,cacheHitRate,cacheWriteReported,costReported,fixedPrefixCarriedTokens,fixedPrefixShareOfPrompt,reasoningPartsScanned,reasoningEmptyTextParts,
 latency{requests,ttftMsMed,ttftMsP90,streamMsMed,totalMsMed},
 toolOverflow{parts,truncatedParts,capHits,outputPaths}}, active{fromSeq,levelTokens,
 composition[]}, compactions[], crossings[], bands[], series?, notes[],
@@ -280,6 +290,24 @@ carries no per-request cost breakdown by cache class. Field definitions:
   carrying the fields, missing/negative samples excluded per metric.
 - `totals.cacheWriteReported`: false when no assistant reports cache-write
   tokens (provider does not report writes).
+- `totals.costReported`: false when cost is exactly 0 beside real token usage
+  (same rule as `meta.costReported`): the provider reported no price, so a
+  recorded 0 is not a free run. Human context output then prints
+  `cost: not reported`.
+- `totals.fixedPrefixCarriedTokens`: `fixedPrefix.totalTokensEst` x
+  `assistantRequests` (tokened requests) — the estimated fixed-prefix tokens
+  carried across the session. `totals.fixedPrefixShareOfPrompt` is that
+  carried estimate divided by `promptTokens` (null when `promptTokens` is
+  0); `tokensEst` stays the round(bytes/4) estimate it always was.
+- `skillLoads[]`: `session_part` tool parts named `skill` grouped by
+  `state.input.id`, over the whole part scan (session-wide, not the active
+  window): `{id, count, bytes}` with `bytes` the tool output text bytes
+  (`state.output` plus summed `state.content` texts); skill text never
+  leaves the store. This is separate from the composition `skill` bucket
+  above, which stays empty in v1.
+- `forkBoundarySeq`: the seq in the SOURCE session (`forkSessionId`) of
+  `fork_boundary.messageID`; null when not a fork or unresolved
+  (unresolved forks add a notes entry saying so).
 - `totals.toolOverflow`: session_part tool parts with
   `state.metadata.truncated` true, output-text bytes > 51200, and an
   `outputPath` present (counts only; paths are never emitted).
@@ -372,6 +400,11 @@ both sessions' first user message texts hash (sha256) identically AND
 both `firstUserLength` values are at least 80 chars (below that a match
 cannot distinguish tasks; the notes say so with the lengths on each side);
 it is a hint, not proof of identical task.
+A side whose meta carries `costReported: false` contributes null cost: its
+`normalized.costPerRequest` and the `delta.cost` read null (never a fabricated
+0), and the human cost line says `not reported`. A forked side carries
+`forkSessionId`/`forkBoundarySeq` (the source-session seq of the fork
+boundary); human output names that shared-history boundary for forked sides.
 An unknown session exits 1 naming the side (`session a` / `session b`),
 an unreadable DB exits 1 naming the side and the reason; a missing
 second session is a usage error (2).
@@ -381,17 +414,41 @@ second session is a usage error (2).
 `ow stats [--since <window>] [--json]` aggregates assistant messages by day
 (UTC, from `session_message.time_created`) in one scan: per day `requests`,
 `promptTokens`, `cacheRead`, `cacheWrite`, `cacheHitRate`, `cost`,
-`outputTokens`, with per-model and per-agent buckets of the same shape
+`outputTokens`, `costKnownRequests` (rows carrying a numeric `$.cost`),
+`costZeroRequests` (of those, exactly 0), `compactions`, and
+`latency{requests,ttftMsMed,ttftMsP90,streamMsMed,totalMsMed}`, with per-model and per-agent buckets of the same shape
 inside each day row (single level, no cartesian day×model×agent cube).
 Model/agent are per-request from the message data (`$.model.id`, `$.agent`),
 so a mid-session model switch attributes correctly; rows without a
 model/agent contribute to the day totals only. `requests` counts every
 assistant row in the window; token sums cover tokened rows only
 (`$.tokens.input` present). `--json` emits
-`{schema: 1, window, rows: [{date, ...bucket, byModel{}, byAgent{}}], totals}`;
-human output is one compact line per date plus a total line. Exits: 0 ok,
-1 unreadable store, 2 usage (a session positional, `--log`). A `--since`
+`{schema: 1, window, rows: [{date, ...bucket, byModel{}, byAgent{}}], totals, byModelTotals{}}`
+plus, with `--baseline <file>`, `baseline{path, delta{totals, byModel[]}}`;
+human output is one compact line per date plus a total line carrying the
+latency/cost-known/compaction summary. Exits: 0 ok,
+1 unreadable store or baseline file, 2 usage (a session positional, `--log`,
+invalid or schema-mismatched baseline). A `--since`
 window announces itself like every other reader.
+
+Latency spans are per assistant `$.time.*`: TTFT = firstToken-created,
+stream = (streamed ?? completed)-firstToken, total = completed-created;
+medians (and TTFT p90, nearest-rank) pool over rows carrying the fields,
+per metric, missing/negative samples excluded; a metric with no samples
+reads null. `compactions` counts `type='compaction'` rows in the same
+window by day (a second light scan), attributed to `byModel` when the
+compaction carries a model (compactions carry no agent, so `byAgent`
+compactions stay 0). `byModelTotals` pools the per-day model buckets
+across the window (latency samples pooled, so its medians are real).
+`--baseline <file>` reads a previous `stats --json` snapshot and deltas
+totals plus pooled `byModel` on `cost`, `cacheHitRate`, `requests` and
+`ttftMsMed`: a field either side lacks reads absent (null in JSON,
+`absent` in human), never 0. Snapshots without `byModelTotals` pool their
+per-day `byModel` rows for cost/requests/cacheHitRate and read TTFT
+absent (per-day medians cannot be pooled honestly); a baseline whose
+`schema` is present and not 1 exits 2. Snapshot weekly like digest:
+`ow stats --json --since 7d > <state>/stats/<date>.json`, then
+`ow stats --since 7d --baseline <state>/stats/<last-week>.json`.
 
 ## Size stats on shell records (legacy = null, never 0)
 
@@ -424,7 +481,11 @@ records reports 0 with `sizedRuns: 0`, no size suffix and an empty
 (the model ids the log records themselves carried, kept apart from the
 DB-joined `models[]` which still wins the `model` field);
 the human suffix is ` · ~<tok> tok (<size>)` (repeats) / ` · ~<tok> tok`
-(show), printed only when `sizedRuns > 0`. `digest` metrics add
+(show), printed only when `sizedRuns > 0`. `reads` per-path rows carry
+`sizedRuns` plus `outputBytes`/`tokensEst`/`durationMs` sums over
+sized/timed records only; with `sizedRuns: 0` the size sums read null
+(unknown, never 0 \u2014 `sizedRuns` carries the distinction) and `durationMs`
+reads null when no read was timed. `digest` metrics add
 `outputBytes`, `outputChars`, `inputBytes`, `tokensEst`, `sizedRecords`,
 `truncatedRecords` and root `topOutput[]` (outputBytes desc, cap 10),
 `byModel[]` (per log-carried model; empty when no record carries one) and
@@ -442,9 +503,21 @@ reads absent.
 `ow meta` reports cost honestly: a recorded cost of exactly 0 beside real
 token usage prints `cost: not reported (0 recorded; <in>k in, <out> out)`
 instead of `$0.0000`, and its `--json` meta object carries
-`costReported: false` (`true` otherwise). The `{meta, warning}` envelope is
-unchanged; meta also carries additive `parentId`/`forkSessionId` from
-session_v2 (null when absent). When the DB cannot be opened at all, meta
+`costReported: false` (`true` otherwise). The meta `--json` root is
+`{schema: 1, meta, warning}`; meta also carries additive
+`parentId`/`forkSessionId`, `idleOutcome` (succeeded/failed/interrupted;
+null until the session goes idle), `sessionAgent` and `sessionModel` (the
+session_v2 columns themselves, as opposed to the last assistant message's
+agent/model), and `forkBoundarySeq` (the source-session seq of
+`fork_boundary.messageID`; null when not a fork or unresolved, and an
+unresolved boundary also returns a warning). No busy/idle durations are
+emitted: verified live against the store (readonly), `time_busy` and
+`time_idle` are epoch-millisecond timestamps of the LAST busy/idle
+transition \u2014 their values sit in the `time_created` magnitude,
+`time_updated - time_created` is the session span they do not sum to, and
+`time_idle - time_busy` tracks only the last segment (it goes negative on
+long-lived sessions) \u2014 so an accumulated busy/idle total cannot be
+derived from them honestly. Unknown stays null, never 0. When the DB cannot be opened at all, meta
 warns `meta unreadable: <reason>` — distinct from `session not in db`.
 
 ## Masking (single point)

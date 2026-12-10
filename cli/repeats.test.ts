@@ -469,8 +469,9 @@ describe("meta cost honesty", () => {
     expect(human.code).toBe(0)
     expect(human.out).toContain("cost: not reported (0 recorded; 12k in, 1.5k out)")
     const json = await captureRun(["meta", "zero", "--db", dbPath, "--json"])
-    const payload = JSON.parse(json.out) as { meta: Record<string, unknown>; warning: unknown }
-    expect(Object.keys(payload)).toEqual(["meta", "warning"])
+    const payload = JSON.parse(json.out) as { schema: number; meta: Record<string, unknown>; warning: unknown }
+    expect(Object.keys(payload)).toEqual(["schema", "meta", "warning"])
+    expect(payload.schema).toBe(1)
     expect(payload.meta["costReported"]).toBe(false)
     expect(payload.meta["cost"]).toBe(0)
   })

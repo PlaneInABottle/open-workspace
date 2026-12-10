@@ -534,6 +534,25 @@ describe("listSessions", () => {
     expect(all.length).toBe(1)
     expect(all[0].workdir).toBe("/stored/dir")
   })
+
+  test("enriches rows with the stored session_v2 summary (cost=0 unreported)", async () => {
+    const { mkdtemp, writeFile } = await import("node:fs/promises")
+    const { tmpdir } = await import("node:os")
+    const { join: joinPath } = await import("node:path")
+    const { Database } = await import("bun:sqlite")
+    const dir = await mkdtemp(joinPath(tmpdir(), "list-test-"))
+    const logPath = joinPath(dir, "events.jsonl")
+    await writeFile(logPath, JSON.stringify({ sessionID: "s1", timestamp: "2026-10-05T10:00:00.000Z", workdir: "/a/project", command: "echo hi", outcome: "success" }) + "\n")
+    const dbPath = joinPath(dir, "opencode.db")
+    const db = new Database(dbPath)
+    db.run("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, fork_session_id TEXT, title TEXT, idle_outcome TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER)")
+    db.prepare("INSERT INTO session_v2 (id, directory, parent_id, fork_session_id, title, idle_outcome, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run("s1", "/a/project", "p1", "f1", "Job One", "interrupted", 0, 100, 10, 5, 50, 0)
+    db.close()
+    const { listSessions } = await import("./join")
+    const all = await listSessions({ logPath, dbPath })
+    expect(all[0]).toMatchObject({ parentId: "p1", forkSessionId: "f1", title: "Job One", directory: "/a/project", idleOutcome: "interrupted", cost: 0, costReported: false })
+    expect(all[0].tokens).toEqual({ input: 100, output: 10, reasoning: 5, cacheRead: 50, cacheWrite: 0 })
+  })
 })
 
 describe("tool-call", () => {
@@ -555,8 +574,8 @@ describe("readDigest", () => {
   test("aggregates reads by path with agents and ranges", () => {
     const { readDigest, formatReads } = require("./join") as typeof import("./join")
     const records = [
-      { kind: "tool-call", tool: "read", args: JSON.stringify({ path: "a.ts", offset: 1, limit: 50 }), agent: "explore" },
-      { kind: "tool-call", tool: "read", args: JSON.stringify({ path: "a.ts", offset: 51, limit: 50 }), agent: "explore" },
+      { kind: "tool-call", tool: "read", args: JSON.stringify({ path: "a.ts", offset: 1, limit: 50 }), agent: "explore", outputBytes: 100, tokensEst: 25, durationMs: 1000 },
+      { kind: "tool-call", tool: "read", args: JSON.stringify({ path: "a.ts", offset: 51, limit: 50 }), agent: "explore", outputBytes: 300, tokensEst: 76, durationMs: 2000 },
       { kind: "tool-call", tool: "read", args: JSON.stringify({ path: "b.ts" }), agent: "build" },
       { command: "echo hi", outcome: "success" },
     ]
@@ -565,6 +584,9 @@ describe("readDigest", () => {
     expect(stats[0]).toMatchObject({ path: "a.ts", reads: 2, agents: ["explore"] })
     expect(stats[0].ranges).toEqual(["1-51", "51-101"])
     expect(formatReads(stats)).toContain("2x a.ts (explore) [lines: 1-51, 51-101]")
+    expect(stats[0]).toMatchObject({ sizedRuns: 2, outputBytes: 400, tokensEst: 101, durationMs: 3000 })
+    expect(stats[1]).toMatchObject({ path: "b.ts", sizedRuns: 0, outputBytes: null, tokensEst: null, durationMs: null })
+    expect(formatReads(stats)).toContain("~101 tok")
   })
 })
 
@@ -621,6 +643,42 @@ describe("sessionMeta", () => {
     const text = formatMeta(meta!)
     expect(text).toContain("cache: hit 55.6%")
     expect(text).toContain("context: avg 450 tok, max 500 tok")
+  })
+
+  test("outcome/agent/model/fork boundary from session_v2; busy/idle durations are never fabricated", async () => {
+    const { mkdtemp } = await import("node:fs/promises")
+    const { tmpdir } = await import("node:os")
+    const { join: joinPath } = await import("node:path")
+    const { Database } = await import("bun:sqlite")
+    const { sessionMeta, formatMeta } = await import("./join")
+    const dir = await mkdtemp(joinPath(tmpdir(), "meta-outcome-"))
+    const dbPath = joinPath(dir, "opencode.db")
+    const db = new Database(dbPath)
+    db.run("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL, directory TEXT NOT NULL, version TEXT NOT NULL, title TEXT, cost REAL DEFAULT 0 NOT NULL, tokens_input INTEGER DEFAULT 0 NOT NULL, tokens_output INTEGER DEFAULT 0 NOT NULL, tokens_reasoning INTEGER DEFAULT 0 NOT NULL, tokens_cache_read INTEGER DEFAULT 0 NOT NULL, tokens_cache_write INTEGER DEFAULT 0 NOT NULL, summary_additions INTEGER, summary_deletions INTEGER, summary_files INTEGER, parent_id TEXT, fork_session_id TEXT, fork_boundary TEXT, agent TEXT, model TEXT, idle_outcome TEXT, time_busy INTEGER, time_idle INTEGER)")
+    db.run("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)")
+    db.prepare("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost, tokens_input, tokens_output) VALUES ('src1','p','s','/w','v',0,0,0)").run()
+    db.prepare("INSERT INTO session_v2 (id, project_id, slug, directory, version, fork_session_id, fork_boundary, agent, model, idle_outcome, time_busy, time_idle, cost, tokens_input, tokens_output) VALUES ('s1','p','s','/w','v','src1',?, 'implementer', ?, 'interrupted', 5000, 9000, 0, 100, 10)").run(JSON.stringify({ type: "through", messageID: "mb1" }), JSON.stringify({ id: "model-z", providerID: "prov", variant: "max" }))
+    db.prepare("INSERT INTO session_v2 (id, project_id, slug, directory, version, fork_session_id, fork_boundary) VALUES ('s2','p','s','/w','v','src1',?)").run(JSON.stringify({ type: "through", messageID: "missing-id" }))
+    db.prepare("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('mb1','src1','user',7,0,0,'{\"text\":\"boundary\"}')").run()
+    db.prepare("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1','s1','assistant',1,0,0,'{}')").run()
+    db.close()
+    const { meta, warning } = await sessionMeta({ dbPath, sessionID: "s1" })
+    expect(warning).toBeNull()
+    expect(meta?.idleOutcome).toBe("interrupted")
+    expect(meta?.sessionAgent).toBe("implementer")
+    expect(meta?.sessionModel).toBe("model-z")
+    expect(meta?.forkBoundarySeq).toBe(7)
+    expect(meta && "timeBusyMs" in meta).toBe(false)
+    expect(meta && "timeIdleMs" in meta).toBe(false)
+    const text = formatMeta(meta!)
+    expect(text).toContain("outcome: interrupted")
+    expect(text).toContain("agent: implementer")
+    expect(text).toContain("session model: model-z")
+    expect(text).toContain("boundary seq 7")
+    expect(text).not.toContain("busy")
+    const bad = await sessionMeta({ dbPath, sessionID: "s2" })
+    expect(bad.meta?.forkBoundarySeq).toBeNull()
+    expect(bad.warning).toContain("fork boundary unresolved")
   })
 })
 

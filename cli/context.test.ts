@@ -38,6 +38,11 @@ const buildDb = async (withParts = true): Promise<string> => {
   db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost, parent_id) VALUES ('ses_rich_child','p','s','/w','v',0,'ses_rich')")
   db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_long_a','p','s','/w','v',0.5)")
   db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_long_b','p','s','/w','v',0.5)")
+  db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost, tokens_input, tokens_output, tokens_reasoning) VALUES ('ses_free','p','s','/w','v',0,150,15,5)")
+  db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_fsrc','p','s','/w','v',0)")
+  db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_skills','p','s','/w','v',0)")
+  db.prepare("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost, fork_session_id, fork_boundary) VALUES ('ses_forked','p','s','/w','v',0.5,'ses_fsrc',?)").run(JSON.stringify({ type: "through", messageID: "m_fsrc3" }))
+  db.prepare("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost, fork_session_id, fork_boundary) VALUES ('ses_forkbad','p','s','/w','v',0.5,'ses_fsrc',?)").run(JSON.stringify({ type: "through", messageID: "missing-boundary" }))
   const hashI0 = "a".repeat(64)
   const hashI1 = "b".repeat(64)
   const hashS = "c".repeat(64)
@@ -79,6 +84,20 @@ const buildDb = async (withParts = true): Promise<string> => {
   M("mr5", "ses_rich", "assistant", 5, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 10, 400, 50, 5), time: { created: 20000, firstToken: 23000, streamed: 24500, completed: 25000 } })
   M("mr6", "ses_rich", "assistant", 6, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 10, 400, 0, 5), time: { created: 30000, firstToken: 32000, streamed: 33000, completed: 34000 } })
   M("mr7", "ses_rich", "assistant", 7, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 10, 400, 0, 5) })
+  M("mf1", "ses_fsrc", "user", 1, { text: "source start" })
+  M("mf2", "ses_fsrc", "assistant", 2, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 5, 0, 0, 0) })
+  M("m_fsrc3", "ses_fsrc", "user", 3, { text: "boundary point" })
+  M("mf4", "ses_fsrc", "assistant", 4, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 5, 0, 0, 0) })
+  M("mk1f", "ses_forked", "user", 1, { text: "fork start" })
+  M("mk2f", "ses_forked", "assistant", 2, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 5, 0, 0, 0) })
+  M("mk1b", "ses_forkbad", "user", 1, { text: "bad fork start" })
+  M("mk2b", "ses_forkbad", "assistant", 2, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 5, 0, 0, 0) })
+  M("mfree1", "ses_free", "user", 1, { text: "free task" })
+  M("mfree2", "ses_free", "assistant", 2, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 10, 200, 0, 5) })
+  M("mfree3", "ses_free", "assistant", 3, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(50, 5, 100, 0, 0) })
+  M("msk1", "ses_skills", "user", 1, { text: "skills task" })
+  M("msk2", "ses_skills", "assistant", 2, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 5, 0, 0, 0) })
+  M("msk3", "ses_skills", "assistant", 3, { agent: "build", model: { id: "model-a", providerID: "p" }, ...tokens(100, 5, 0, 0, 0) })
   if (withParts) {
     const part = db.prepare("INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
     const P = (mid: string, sid: string, ord: number, data: unknown) => {
@@ -94,6 +113,9 @@ const buildDb = async (withParts = true): Promise<string> => {
     P("m_tr2", "ses_tr", 0, { type: "reasoning", text: "", native: { reasoningEncryptedContent: "\u015f".repeat(20) } })
     P("m_tr2", "ses_tr", 1, { type: "text", text: "\u015feker" })
     P("m_tr2", "ses_tr", 2, { type: "tool", name: "shell", state: { status: "completed", output: "\u00e7\u0131kt\u0131" } })
+    P("msk2", "ses_skills", 0, { type: "tool", name: "skill", state: { status: "completed", input: { id: "skill-a" }, output: "12345", content: [{ type: "text", text: "abc" }] } })
+    P("msk3", "ses_skills", 0, { type: "tool", name: "skill", state: { status: "completed", input: { id: "skill-a" }, output: "", content: [{ type: "text", text: "xy" }] } })
+    P("msk3", "ses_skills", 1, { type: "tool", name: "skill", state: { status: "completed", input: { id: "skill-b" }, output: "z", content: [] } })
     P("mr2", "ses_rich", 0, { type: "reasoning", text: "", native: { reasoningOpaque: "o".repeat(10) } })
     P("mr5", "ses_rich", 0, { type: "reasoning", text: "", native: { reasoningEncryptedContent: "e".repeat(20) } })
     P("mr5", "ses_rich", 1, { type: "reasoning", text: "filled", native: { reasoningEncryptedContent: "z".repeat(99) } })
@@ -350,6 +372,9 @@ describe("audit2/research fields", () => {
     expect(payload.todos).toEqual({ writes: 2, openAtEnd: 2, maxPendingAgeMs: 60000 })
     // R6 fan-out + R1 fixed prefix.
     expect(payload.fanOut).toEqual({ children: 1, depth: 2 })
+    expect(payload.totals.costReported).toBe(true)
+    expect(payload.totals.fixedPrefixCarriedTokens).toBe(35 * 4)
+    expect(payload.totals.fixedPrefixShareOfPrompt).toBeCloseTo(140 / 2100, 4)
     expect(payload.fixedPrefix).toEqual({
       entries: [
         { key: "core/instructions", chars: 100, bytes: 100, tokensEst: 25 },
@@ -415,5 +440,63 @@ describe("audit2/research fields", () => {
     expect(plainPayload.meta.cacheWriteReported).toBe(false)
     const human = await captureRun(["meta", "ses_rich", "--db", dbPath])
     expect(human.out).toContain("fan-out: 1 children")
+  })
+
+  test("forkBoundarySeq resolves in the source session; unresolved is null + notes (context and meta)", async () => {
+    const dbPath = await buildDb()
+    const forked = await captureRun(["context", "ses_forked", "--db", dbPath, "--json"])
+    const forkedPayload = JSON.parse(forked.out) as Record<string, any>
+    expect(forkedPayload.forkSessionId).toBe("ses_fsrc")
+    expect(forkedPayload.forkBoundarySeq).toBe(3)
+    expect(forkedPayload.notes.join(" ")).not.toContain("fork boundary unresolved")
+    const bad = await captureRun(["context", "ses_forkbad", "--db", dbPath, "--json"])
+    const badPayload = JSON.parse(bad.out) as Record<string, any>
+    expect(badPayload.forkBoundarySeq).toBeNull()
+    expect(badPayload.notes.join(" ")).toContain("fork boundary unresolved")
+    const meta = await captureRun(["meta", "ses_forked", "--db", dbPath, "--json"])
+    const metaPayload = JSON.parse(meta.out) as Record<string, any>
+    expect(metaPayload.meta.forkBoundarySeq).toBe(3)
+    const cmp = await captureRun(["compare", "ses_ctx", "ses_forked", "--db", dbPath, "--json"])
+    const cmpPayload = JSON.parse(cmp.out) as Record<string, any>
+    expect(cmpPayload.b.forkSessionId).toBe("ses_fsrc")
+    expect(cmpPayload.b.forkBoundarySeq).toBe(3)
+    expect(cmpPayload.notes.join(" ")).toContain("boundary seq 3")
+    const cmpHuman = await captureRun(["compare", "ses_ctx", "ses_forked", "--db", dbPath])
+    expect(cmpHuman.out).toContain("fork: B from ses_fsrc (boundary seq 3)")
+  })
+
+  test("skillLoads rollup groups session_part skill tools by input id with output bytes", async () => {
+    const dbPath = await buildDb()
+    const result = await captureRun(["context", "ses_skills", "--db", dbPath, "--json"])
+    expect(result.code).toBe(0)
+    const payload = JSON.parse(result.out) as Record<string, any>
+    expect(payload.skillLoads).toEqual([
+      { id: "skill-a", count: 2, bytes: 10 },
+      { id: "skill-b", count: 1, bytes: 1 },
+    ])
+    const human = await captureRun(["context", "ses_skills", "--db", dbPath])
+    expect(human.out).toContain("skill loads: 3 parts across 2 skills")
+  })
+
+  test("cost 0 beside real tokens: context costReported false; compare cost deltas null, human says not reported", async () => {
+    const dbPath = await buildDb()
+    const ctx = await captureRun(["context", "ses_free", "--db", dbPath, "--json"])
+    const ctxPayload = JSON.parse(ctx.out) as Record<string, any>
+    expect(ctxPayload.totals.cost).toBe(0)
+    expect(ctxPayload.totals.costReported).toBe(false)
+    const ctxHuman = await captureRun(["context", "ses_free", "--db", dbPath])
+    expect(ctxHuman.out).toContain("cost: not reported")
+    const self = await captureRun(["compare", "ses_free", "ses_free", "--db", dbPath, "--json"])
+    const selfPayload = JSON.parse(self.out) as Record<string, any>
+    expect(selfPayload.delta.cost).toBeNull()
+    expect(selfPayload.a.normalized.costPerRequest).toBeNull()
+    expect(selfPayload.delta.normalized.costPerRequest).toBeNull()
+    const cmp = await captureRun(["compare", "ses_ctx", "ses_free", "--db", dbPath, "--json"])
+    const cmpPayload = JSON.parse(cmp.out) as Record<string, any>
+    expect(cmpPayload.delta.cost).toBeNull()
+    expect(cmpPayload.a.normalized.costPerRequest).toBe(0.5)
+    expect(cmpPayload.b.normalized.costPerRequest).toBeNull()
+    const human = await captureRun(["compare", "ses_ctx", "ses_free", "--db", dbPath])
+    expect(human.out).toContain("cost: $1.5000 -> not reported")
   })
 })

@@ -227,13 +227,14 @@ describe("--since readers guard + window envelope", () => {
 describe("cli --json shapes", () => {
   test("sessions envelope keeps stable English keys", () => {
     const payload = toSessionsJson([
-      { sessionID: "s1", commands: 2, fileEdits: 1, fails: 0, first: "a", last: "b", workdir: "/w" },
+      { sessionID: "s1", commands: 2, fileEdits: 1, fails: 0, first: "a", last: "b", workdir: "/w", parentId: null, forkSessionId: null, title: "T", directory: "/w", idleOutcome: "succeeded", cost: 0, costReported: false, tokens: { input: 10, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 } },
     ])
-    expect(Object.keys(payload)).toEqual(["sessions", "window", "coverage", "warnings"])
+    expect(Object.keys(payload)).toEqual(["schema", "sessions", "window", "coverage", "warnings"])
+    expect(payload.schema).toBe(1)
     expect(payload.window).toBeNull()
     expect(payload.coverage).toBeNull()
     expect(Object.keys(payload.sessions[0]).sort()).toEqual(
-      ["commands", "fails", "fileEdits", "first", "last", "sessionID", "workdir"].sort(),
+      ["commands", "cost", "costReported", "directory", "fails", "fileEdits", "first", "forkSessionId", "idleOutcome", "last", "parentId", "sessionID", "title", "tokens", "workdir"].sort(),
     )
     expect(() => JSON.stringify(payload)).not.toThrow()
   })

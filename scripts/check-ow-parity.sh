@@ -42,6 +42,30 @@ strip_warnings() {
   sed -e 's/,"warnings":\[\]//'
 }
 
+# Additive root schema:1 plus per-session session_v2 summary keys
+# (parentId/forkSessionId/title/directory/idleOutcome/cost/costReported/
+# tokens) are asserted present on the new side, then stripped by a JSON
+# walk (key order preserved; compact separators match JSON.stringify for
+# the fixture bytes) so every remaining byte stays byte-compared.
+strip_session_summary() {
+  python3 -c '
+import json, sys
+raw = sys.stdin.read()
+d = json.loads(raw)
+if d.get("schema") != 1:
+    sys.exit("schema key missing on new")
+del d["schema"]
+want = {"parentId", "forkSessionId", "title", "directory", "idleOutcome", "cost", "costReported", "tokens"}
+for s in d.get("sessions", []):
+    missing = want - set(s)
+    if missing:
+        sys.exit("session summary keys missing: " + str(sorted(missing)))
+    for k in want:
+        del s[k]
+sys.stdout.write(json.dumps(d, separators=(",", ":"), ensure_ascii=False) + "\n")
+'
+}
+
 run_case_window_json() {
   local name="$1"
   shift
@@ -63,7 +87,13 @@ run_case_window_json() {
     echo "PARITY FAIL(warnings key missing on new): $name"
     fail=1
   fi
-  if ! diff -u <(strip_window <"$OUT/$name.old.out") <(strip_window < <(strip_coverage < <(strip_warnings <"$OUT/$name.new.out"))); then
+  if ! strip_session_summary <"$OUT/$name.new.out" >"$OUT/$name.new.summary-stripped"; then
+    echo "PARITY FAIL(session summary/schema keys missing on new): $name"
+    fail=1
+  fi
+  strip_warnings <"$OUT/$name.new.summary-stripped" | strip_coverage | strip_window >"$OUT/$name.new.stripped"
+  strip_window <"$OUT/$name.old.out" >"$OUT/$name.old.stripped"
+  if ! diff -u "$OUT/$name.old.stripped" "$OUT/$name.new.stripped"; then
     echo "PARITY FAIL(stdout): $name"
     fail=1
   fi
