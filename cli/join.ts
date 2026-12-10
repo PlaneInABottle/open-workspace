@@ -14,7 +14,7 @@ export const MAX_TEXT_CHARS = 500
 type Dict = Record<string, unknown>
 
 export type SidecarRecord = Dict & { sessionID?: unknown; messageID?: unknown }
-export type EnrichedRecord = SidecarRecord & { intent: string | null; taskRef: string | null; model: { id: string; provider: string } | null }
+export type EnrichedRecord = SidecarRecord & { intent: string | null; taskRef: string | null; model: { id: string; provider: string } | null; logModel: string | null }
 
 const modelOf = (data: Dict): { id: string; provider: string } | null => {
   const model = asDict(data.model)
@@ -26,6 +26,18 @@ const modelOf = (data: Dict): { id: string; provider: string } | null => {
 
 const asDict = (value: unknown): Dict | undefined =>
   typeof value === "object" && value !== null ? (value as Dict) : undefined
+
+
+/** Model id the log record itself carried (sidecar `model` string or {id}),
+ * preserved separately: the DB join's model overwrites `model`, never this. */
+const logModelOf = (record: SidecarRecord): string | null => {
+  const value = record.model
+  if (typeof value === "string" && value.length > 0) return value
+  const dict = asDict(value)
+  if (dict && typeof dict.id === "string" && dict.id.length > 0) return dict.id
+  if (dict && typeof dict.modelID === "string" && dict.modelID.length > 0) return dict.modelID
+  return null
+}
 
 const clip = (value: unknown): string | null => {
   if (typeof value !== "string" || value.trim().length === 0) return null
@@ -129,13 +141,14 @@ export const attachIntent = (
   rows: MessageRow[],
 ): EnrichedRecord => {
   const base = sidecar as EnrichedRecord
+  const logModel = logModelOf(sidecar)
   const messageID = typeof sidecar.messageID === "string" ? sidecar.messageID : null
-  if (!messageID) return { ...base, intent: null, taskRef: null, model: null }
+  if (!messageID) return { ...base, intent: null, taskRef: null, model: null, logModel }
   const index = rows.findIndex((row) => row.id === messageID)
-  if (index < 0) return { ...base, intent: null, taskRef: null, model: null }
+  if (index < 0) return { ...base, intent: null, taskRef: null, model: null, logModel }
   const sameRow = textParts(rows[index].data)[0] ?? null
   const taskRef = precedingUserText(rows, index)
-  return { ...base, intent: sameRow ?? taskRef, taskRef, model: modelOf(rows[index].data) }
+  return { ...base, intent: sameRow ?? taskRef, taskRef, model: modelOf(rows[index].data), logModel }
 }
 
 export const loadSessionMessages = (
@@ -314,7 +327,7 @@ export const joinSession = async (options: {
   }
   if (!rows) {
     warnings.push("message table unavailable — records emitted without intent")
-    return { records: sidecar.map((record) => ({ ...record, intent: null, taskRef: null, model: null })), warnings, logUnreadable, invalid }
+    return { records: sidecar.map((record) => ({ ...record, intent: null, taskRef: null, model: null, logModel: logModelOf(record) })), warnings, logUnreadable, invalid }
   }
   return { records: sidecar.map((record) => attachIntent(record, rows)), warnings, logUnreadable, invalid }
 }
@@ -327,6 +340,8 @@ export type GroupedLine = {
   agents: string[]
   sessions: string[]
   models: string[]
+  /** Model ids carried by the log records themselves (logModel), kept apart from the DB-joined models above. */
+  logModels: string[]
   failReason: string | null
   /** Distinct reasons beyond the first (cap 2 stored; see failReasonCount). */
   failReasons: string[]
@@ -345,6 +360,16 @@ export type GroupedLine = {
   durationMaxMs: number
   /** How many merged records actually carried a duration. */
   timedRuns: number
+  /** Sum of non-null outputBytes across merged records (0 when none sized). */
+  outputBytesTotal: number
+  /** Sum of non-null tokensEst (estimate) across merged records. */
+  tokensEstTotal: number
+  /** Sum of non-null outputChars across merged records (0 when none sized). */
+  outputCharsTotal: number
+  /** Sum of non-null inputBytes across merged records (0 when none sized). */
+  inputBytesTotal: number
+  sizedRuns: number
+  truncatedRuns: number
 }
 
 const MAX_STORED_VARIANTS = 50
@@ -363,6 +388,11 @@ export const formatDuration = (ms: number): string => {
 
 const durationOf = (record: EnrichedRecord): number | null => {
   const value = record.durationMs
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+const sizeOf = (record: EnrichedRecord, field: "outputBytes" | "outputChars" | "inputBytes" | "tokensEst"): number | null => {
+  const value = record[field]
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
 }
 
@@ -690,12 +720,22 @@ export type SessionMeta = {
   compactions: number
   lastWord: string | null
   models: string[]
+  /** Mean per-request prompt tokens over assistants carrying tokens. */
+  avgContextTokens: number | null
+  maxContextTokens: number | null
+  /** cacheRead / (input+cacheRead+cacheWrite) summed over tokened assistants. */
+  cacheHitRate: number | null
+  /** session_v2 parent_id (spawn tree link); null when absent/no parent. */
+  parentId: string | null
+  /** session_v2 fork_session_id (fork source); null when absent/not a fork. */
+  forkSessionId: string | null
 }
 
 export const sessionMeta = async (options: { dbPath?: string; sessionID: string }): Promise<{ meta: SessionMeta | null; warning: string | null }> => {
   const empty: SessionMeta = {
     sessionID: options.sessionID, title: null, directory: null, cost: null, costReported: true,
     tokens: null, additions: null, deletions: null, files: null, userTurns: 0, assistantTurns: 0, compactions: 0, lastWord: null, models: [],
+    avgContextTokens: null, maxContextTokens: null, cacheHitRate: null, parentId: null, forkSessionId: null,
   }
   try {
     const { Database } = await import("bun:sqlite")
@@ -726,6 +766,21 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
         }
       } catch {
         // turn counts are best-effort
+      }
+      try {
+        const promptExpr = "COALESCE(json_extract(data,'$.tokens.input'),0) + COALESCE(json_extract(data,'$.tokens.cache.read'), json_extract(data,'$.tokens.cacheRead'), 0) + COALESCE(json_extract(data,'$.tokens.cache.write'), json_extract(data,'$.tokens.cacheWrite'), 0)"
+        const agg = db.query(`SELECT COUNT(*) AS n, AVG(${promptExpr}) AS avgPrompt, MAX(${promptExpr}) AS maxPrompt, SUM(COALESCE(json_extract(data,'$.tokens.input'),0)) AS inSum, SUM(COALESCE(json_extract(data,'$.tokens.cache.read'), json_extract(data,'$.tokens.cacheRead'), 0)) AS readSum, COALESCE(SUM(COALESCE(json_extract(data,'$.tokens.cache.write'), json_extract(data,'$.tokens.cacheWrite'), 0)), 0) AS writeSum FROM session_message WHERE session_id = ? AND type = 'assistant' AND json_extract(data,'$.tokens.input') IS NOT NULL`).get(options.sessionID) as Dict | null
+        if (agg && typeof agg.n === "number" && agg.n > 0) {
+          if (typeof agg.avgPrompt === "number" && Number.isFinite(agg.avgPrompt)) meta.avgContextTokens = Math.round(agg.avgPrompt)
+          if (typeof agg.maxPrompt === "number" && Number.isFinite(agg.maxPrompt)) meta.maxContextTokens = agg.maxPrompt
+          const inSum = typeof agg.inSum === "number" ? agg.inSum : 0
+          const readSum = typeof agg.readSum === "number" ? agg.readSum : 0
+          const writeSum = typeof agg.writeSum === "number" ? agg.writeSum : 0
+          const denom = inSum + readSum + writeSum
+          meta.cacheHitRate = denom > 0 ? Number((readSum / denom).toFixed(4)) : null
+        }
+      } catch {
+        // context aggregates are best-effort
       }
       try {
         const lastRows = db.query("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC LIMIT 5").all(options.sessionID) as { data: unknown }[]
@@ -761,6 +816,15 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
       } catch {
         // models are best-effort
       }
+      try {
+        const graph = db.query("SELECT parent_id AS parentId, fork_session_id AS forkSessionId FROM session_v2 WHERE id = ?").get(options.sessionID) as Dict | null
+        if (graph) {
+          if (typeof graph.parentId === "string" && graph.parentId.length > 0) meta.parentId = graph.parentId
+          if (typeof graph.forkSessionId === "string" && graph.forkSessionId.length > 0) meta.forkSessionId = graph.forkSessionId
+        }
+      } catch {
+        // parent/fork columns are best-effort (older/minimal stores lack them)
+      }
       return { meta, warning: null }
     } finally {
       db.close()
@@ -779,6 +843,29 @@ export const costReported = (meta: { cost: number | null; tokens: SessionMeta["t
   return meta.tokens.input + meta.tokens.output + meta.tokens.reasoning === 0
 }
 
+export type TokenCounts = {
+  input?: number | null
+  cacheRead?: number | null
+  cacheWrite?: number | null
+  cache?: { read?: number | null; write?: number | null } | null
+}
+
+/** Per-request prompt tokens: input + cache.read + cache.write (Q1). Null
+ * when the row carries no token input — absent is never counted as 0. */
+export const promptOf = (tokens: TokenCounts | null | undefined): number | null => {
+  if (!tokens || tokens.input === null || tokens.input === undefined) return null
+  const read = tokens.cacheRead ?? tokens.cache?.read ?? 0
+  const write = tokens.cacheWrite ?? tokens.cache?.write ?? 0
+  return tokens.input + read + write
+}
+
+/** cacheRead / (input+cacheRead+cacheWrite); null when the denominator is 0. */
+export const cacheHitRateOf = (tokens: TokenCounts | null | undefined): number | null => {
+  const prompt = promptOf(tokens)
+  if (prompt === null || prompt <= 0) return null
+  return (tokens?.cacheRead ?? tokens?.cache?.read ?? 0) / prompt
+}
+
 /** Token counts in thousands for the cost line: 12500 -> `12.5k`, 900 -> `900`. */
 const tokensK = (value: number): string => (value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k` : String(value))
 
@@ -795,9 +882,13 @@ export const formatMeta = (meta: SessionMeta): string => {
     )
   }
   if (meta.tokens) out.push(`token: in=${meta.tokens.input} out=${meta.tokens.output} reason=${meta.tokens.reasoning} cache=${meta.tokens.cacheRead}/${meta.tokens.cacheWrite}`)
+  if (meta.cacheHitRate !== null) out.push(`cache: hit ${(meta.cacheHitRate * 100).toFixed(1)}%`)
+  if (meta.avgContextTokens !== null || meta.maxContextTokens !== null) out.push(`context: avg ${meta.avgContextTokens ?? "?"} tok, max ${meta.maxContextTokens ?? "?"} tok`)
   if (meta.additions !== null || meta.deletions !== null) out.push(`changes: +${meta.additions ?? "?"} -${meta.deletions ?? "?"} (${meta.files ?? "?"} files)`)
   out.push(`turns: ${meta.userTurns} user / ${meta.assistantTurns} assistant${meta.compactions > 0 ? ` / ${meta.compactions} compaction` : ""}`)
   if (meta.lastWord) out.push(`last word: ${meta.lastWord}`)
+  if (meta.parentId) out.push(`parent: ${meta.parentId}`)
+  if (meta.forkSessionId) out.push(`fork: ${meta.forkSessionId}`)
   if (meta.models.length > 0) out.push(`models: ${meta.models.join(", ")}`)
   return out.join("\n")
 }
@@ -887,6 +978,7 @@ export const groupByTask = (records: EnrichedRecord[]): TaskGroup[] => {
       const agent = agentOf(record)
       const sess = typeof record.sessionID === "string" ? record.sessionID.slice(0, 13) : null
       const model = record.model && typeof record.model.id === "string" ? record.model.id : null
+      const logModel = typeof record.logModel === "string" && record.logModel.length > 0 ? maskText(record.logModel) : null
       const excerpt = typeof record.excerpt === "string" && record.excerpt.length > 0 ? record.excerpt : null
       const result = typeof record.result === "string" && record.result.length > 0 ? record.result : null
       if (existing) {
@@ -897,9 +989,22 @@ export const groupByTask = (records: EnrichedRecord[]): TaskGroup[] => {
           existing.durationMaxMs = Math.max(existing.durationMaxMs, mergedDuration)
           existing.timedRuns += 1
         }
+        const mergedBytes = sizeOf(record, "outputBytes")
+        if (mergedBytes !== null) {
+          existing.outputBytesTotal += mergedBytes
+          existing.sizedRuns += 1
+        }
+        const mergedTokens = sizeOf(record, "tokensEst")
+        if (mergedTokens !== null) existing.tokensEstTotal += mergedTokens
+        const mergedChars = sizeOf(record, "outputChars")
+        if (mergedChars !== null) existing.outputCharsTotal += mergedChars
+        const mergedInput = sizeOf(record, "inputBytes")
+        if (mergedInput !== null) existing.inputBytesTotal += mergedInput
+        if (record.truncated === true) existing.truncatedRuns += 1
         if (agent && !existing.agents.includes(agent) && existing.agents.length < 3) existing.agents.push(agent)
         if (sess && !existing.sessions.includes(sess) && existing.sessions.length < 5) existing.sessions.push(sess)
         if (model && !existing.models.includes(model) && existing.models.length < 3) existing.models.push(model)
+        if (logModel && !existing.logModels.includes(logModel) && existing.logModels.length < 3) existing.logModels.push(logModel)
         if (!existing.variants.includes(shown) && existing.variants.length < MAX_STORED_VARIANTS) existing.variants.push(shown)
         const shownExcerpt = excerpt ? maskText(excerpt) : null
         const shownResult = result ? maskJsonText(result) : null
@@ -929,6 +1034,7 @@ export const groupByTask = (records: EnrichedRecord[]): TaskGroup[] => {
         agents: agent ? [agent] : [],
         sessions: sess ? [sess] : [],
         models: model ? [model] : [],
+        logModels: logModel ? [logModel] : [],
         failReason: reason,
         failReasons: reason === null ? [] : [reason],
         failReasonCount: reason === null ? 0 : 1,
@@ -941,6 +1047,12 @@ export const groupByTask = (records: EnrichedRecord[]): TaskGroup[] => {
         durationTotalMs: duration ?? 0,
         durationMaxMs: duration ?? 0,
         timedRuns: duration === null ? 0 : 1,
+        outputBytesTotal: sizeOf(record, "outputBytes") ?? 0,
+        tokensEstTotal: sizeOf(record, "tokensEst") ?? 0,
+        outputCharsTotal: sizeOf(record, "outputChars") ?? 0,
+        inputBytesTotal: sizeOf(record, "inputBytes") ?? 0,
+        sizedRuns: sizeOf(record, "outputBytes") === null ? 0 : 1,
+        truncatedRuns: record.truncated === true ? 1 : 0,
       }
       seen.set(dupKey, line)
       lines.push(line)
@@ -987,7 +1099,8 @@ export const formatGrouped = (groups: TaskGroup[], full = false, withSession = f
         line.timedRuns > 0
           ? ` · ${formatDuration(line.durationTotalMs)} (max ${formatDuration(line.durationMaxMs)})`
           : ""
-      out.push(`  [${line.ref}]${who} ${line.signature} — ${line.outcome}${repeat}${reason}${where}${timing}`)
+      const size = line.sizedRuns > 0 ? ` · ~${line.tokensEstTotal} tok` : ""
+      out.push(`  [${line.ref}]${who} ${line.signature} — ${line.outcome}${repeat}${reason}${where}${timing}${size}`)
       const rawMode = full && !sectionBudget
       for (const variant of line.variants.slice(0, full ? line.variants.length : MAX_SHOWN_VARIANTS)) {
         out.push(`      record: ${rawMode ? variant : clipText(variant, 130)}`)

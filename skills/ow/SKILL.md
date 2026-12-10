@@ -1,6 +1,6 @@
 ---
 name: ow
-description: "Observe past shell-command history with the ow CLI (sessions/show/meta/reads/last/repeats/retries/digest/doctor): what ran, what failed, what repeats, what it cost; reuse a past command. Read-only."
+description: "Observe past shell-command history with the ow CLI (sessions/show/meta/reads/last/repeats/retries/digest/context/compare/doctor): what ran, failed, repeats, cost, context growth. Read-only."
 ---
 
 # ow — shell-history observer
@@ -20,6 +20,8 @@ ow last <pattern>          # newest successful command matching <pattern>
 ow repeats --since 5d      # what repeats most (exact command text, any worktree)
 ow retries --since 1d      # what failed then later succeeded
 ow digest --since 7d       # measured window summary + top time sinks
+ow context <session>       # context growth per request: compaction windows, level crossings, cache bands
+ow compare <A> <B>         # two-session delta (b - a) aligned by level crossings
 ```
 
 No ID known: last sidecar line, or bare for latest. Exits: 0 ok, 1 failure, 2 usage
@@ -70,23 +72,49 @@ English human lines; stable English `--json` keys (old keys never change, new ke
 |---|---|
 | `sessions --json` | `{sessions[], window, coverage, warnings}` (`coverage`: `{firstTimestamp, lastTimestamp, pruned}` or null) |
 | `show --json` | `{session, warnings, groups, tree?, window}` |
-| `meta --json` | `{meta, warning}` |
+| `meta --json` | `{meta, warning}` (`meta` also carries `avgContextTokens`, `maxContextTokens`, `cacheHitRate` — null when no tokened assistant) |
 | `reads --json` | `{session, reads, window, warnings}` |
 | `doctor --json` | `{checks[] ({name, ok, detail}), identity: {installed {sha8, dirty, time, binary8}\|null}}` |
-| `repeats --json` | `{window, dir, totals{records,groups}, groups[]}` (`command` masked, `workdirs`, `primaryWorkdir`, `count`, `durationMs`, `untimed`, `failures`, `errors`, `firstSeen`, `lastSeen`, `sessionCount`) |
+| `repeats --json` | `{window, dir, totals{records,groups}, groups[]}` (`command` masked, `workdirs`, `primaryWorkdir`, `count`, `durationMs`, `untimed`, `outputBytes`, `outputChars`, `inputBytes`, `tokensEst`, `sizedRuns`, `truncatedRuns`, `failures`, `errors`, `firstSeen`, `lastSeen`, `sessionCount`) |
 | `retries --json` | `{window, dir, totals{records,groups}, groups[]}` (same block + `successes`, `transitions`, `firstFailureAt`, `firstSuccessAfterAt`) |
-| `digest --json` | `{schema: 1, generatedAt, window, dir, metrics{records,distinctCommands,groups,totalDurationMs,untimed,failures,errors,retries,retryTransitions,sleepMs,sleepRecords,sleepShare}, top[]}` + `baseline{path,delta}` with `--baseline` |
+| `context --json` | `{schema: 1, sessionID, generatedAt, agent, models[], parentId, forkSessionId, reasoningNative{bytes,chars,parts}, syntheticPrefixes[{hash,count,bytes}], totals{assistantRequests,promptTokens,outputTokens,reasoningTokens,cacheRead,cacheWrite,cost,cacheHitRate}, active{fromSeq,levelTokens,composition[]}, compactions[], crossings[], bands[], series? (cost+cacheWrite per point; only with --series), notes[], warnings[]}` — DB only; the skill bucket is empty in v1 (no `skill` message type in the store; see `notes`); composition `bytes` are UTF-8 bytes with additive `chars`; `reasoningNative` (encoded reasoning blobs) is excluded from composition shares; `agent` is the last assistant message's agent only |
+| `compare --json` | `{schema: 1, a{sessionID,meta,totals,active,compactions,crossings[],topToolOutput[],normalized{costPerRequest,promptTokensPerRequest,reasoningShare,outputPerPrompt,cacheWritePerRequest}}, b{...}, delta{cost,promptTokens,cacheHitRate,avgContextTokens,assistantRequests,compactions,normalized{...same keys}}, levelDelta[], sameTaskHint, notes[]}` — deltas are b − a, null when a side is null; `sameTaskHint` is true only when both first user prompts are identical (a hint, not proof of identical task) |
+| `digest --json` | `{schema: 1, generatedAt, window, dir, metrics{records,distinctCommands,groups,totalDurationMs,untimed,failures,errors,retries,retryTransitions,sleepMs,sleepRecords,sleepShare,outputBytes,outputChars,inputBytes,tokensEst,sizedRecords,truncatedRecords}, top[], topOutput[], byAgent[], byModel[], coverage{firstTimestamp,lastTimestamp,droppedRecords,sizedCoverage}}` + `baseline{path,delta}` with `--baseline` (schema stays 1; new fields read absent on old baselines; `byModel` is empty until records carry a log model) |
 | `version --json` | `{version, sha, time, dirty, sidecar}` |
 
 Full behavior: `ow --help` and `ow <command> --help` (verified against
 the installed build; past writeups may describe removed commands).
 
+## Questions this output answers
+
+- Which session fills its context fastest? `ow context <session>` —
+  `crossings[].requestsToReach` per level (e.g. requests to 150k); the
+  envelope `agent` is only the last assistant message's agent, not
+  per-request attribution. `ow compare` aligns two sessions on the same
+  fields (`levelDelta`).
+- How much does a compaction buy? `ow context` —
+  `compactions[].deltaTokens` (after − before level), `reductionPct` /
+  `effective` (level reduction ≥ 50%), and the before/after compositions.
+- At which context level does the cache hit rate fall? `ow context` —
+  `bands[].avgCacheHitRate` per prompt-token band.
+- How much room do skills/instructions take? `ow context` active
+  composition: the `synthetic` + `system` share is the v1 proxy (no
+  separate skill bucket exists in the store — see the envelope `notes`).
+- What does the same work cost on two sessions/models? `ow compare` —
+  `delta` plus normalized `costPerRequest` / `promptTokensPerRequest` /
+  `reasoningShare` / `outputPerPrompt` per side.
+- Which agent produced the repeats, failures and output volume?
+  `ow digest` — `byAgent[]` (records, failures, sized output, duration)
+  and `byModel[]` (same per log-carried model; empty when records carry none);
+  `ow repeats` group `tokensEst` is the `~` output estimate per command.
+
 ## Weekly loop (make the number move)
 
-The ring keeps 50k lines / 100MB — about two weeks at a typical rate and fewer
-when the log churns (the live store currently spans ~8 days) — so a weekly
-snapshot is the only durable baseline: an older comparison window silently
-starts at the oldest retained row. Keep the snapshots in one state directory,
+The ring keeps 500 MiB / 350k lines (the repository-configured caps; the
+built-in default is 100 MiB / 50k lines) — finite retention either way:
+once a cap binds, older rows drop silently and an older comparison window
+starts at the oldest retained row, so a weekly snapshot is the only
+durable baseline. Keep the snapshots in one state directory,
 one file per week, using the same base directory for every command below.
 
 ```sh
@@ -118,14 +146,22 @@ a lower bound, never as proof that nothing else failed.
 ## Measurement limits
 
 - Never type a secret into a command. The observer stores command text verbatim (only readers mask it), so
-  `export TOKEN=…` or `echo KEY=… >> file` lands in the store in clear text. Write secrets with a file
-  editor or a secret store instead, and reference them as `$NAME` in commands.
+  `export TOKEN=…` or `echo KEY=… >> file` lands in the store in clear text. The stored output excerpt is
+  verbatim too — never print a secret to stdout either (output lands in the excerpt in clear text).
+  Write secrets with a file editor or a secret store instead, and reference them as `$NAME` in commands.
 
 - Deduplicate sessions by full canonical ID; prefixes and suffixes can name the same session.
 - Use `sessions` for command totals and `reads` for file-read counts; `show` row multiplicity
   is not an independent execution count.
 - Claim durations only from explicit timings or tool-reported elapsed values: `ow show`'s
   `time:` line is such a timing, and a record without a duration is unknown, never zero.
+- `tokensEst` is an estimate (round(outputBytes/4), shown with `~`), never a
+  measured token count. Legacy records without size stats read as null per
+  record — absent is never 0 bytes; group/digest aggregates sum only sized
+  records and show 0 with `sizedRuns: 0` and no size suffix. A shell record
+  whose excerpt was disabled carries no `truncated` flag (null): there is
+  no stored representation to compare against. Context
+  `levelTokens` are measured; composition shares are byte-based estimates.
   Counts, token totals and gaps do not measure model latency; label sampled extrapolations as estimates.
 - A repeated command is not proven wasted work without matching inputs, revision and target.
   Check which findings a review produced before treating it as discarded or redundant.

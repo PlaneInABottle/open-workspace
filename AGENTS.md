@@ -17,6 +17,7 @@ This is the product source directory. Application repositories are external data
 | --- | --- |
 | CLI dispatch, flags, help | `cli/cli.ts` |
 | Session observer (sessions/show/meta/reads, join/tree) | `cli/join.ts`, `cli/tree.ts`, `cli/signature.ts` |
+| Context growth + compare (DB-only: compaction windows, level crossings, cache bands) | `cli/context.ts`, `cli/compare.ts` |
 | Shared redaction (mask/cap, single source) | `cli/up-evidence.ts` |
 | Build identity (sidecar read) | `cli/build-info.ts` |
 | Doctor checks | `cli/doctor.ts` |

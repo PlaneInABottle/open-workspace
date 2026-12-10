@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { formatDuration, groupByTask, logCoverage, readLogBounds, timedSummary } from "./join"
+import { formatDuration, formatGrouped, groupByTask, logCoverage, readLogBounds, timedSummary } from "./join"
 
 const tempRoot = async (): Promise<string> => mkdtemp(join(tmpdir(), "ow-timings-"))
 
@@ -44,6 +44,26 @@ describe("recorded durations in the grouped view", () => {
     const groups = groupByTask([record("pnpm test"), record("pnpm test")])
     expect(timedSummary(groups)).toBeNull()
     expect(groups[0]!.lines[0]!.timedRuns).toBe(0)
+  })
+
+  test("size stats merge across both init and merge blocks; legacy runs claim nothing", () => {
+    const sized = (command: string, outputBytes: number, tokensEst: number, truncated: boolean) => ({
+      command, outcome: "success", intent: null, messageID: "m", taskRef: "t", outputBytes, tokensEst, truncated,
+    })
+    const groups = groupByTask([
+      sized("pnpm test", 4000, 1000, true),
+      sized("pnpm test", 40, 10, false),
+      { command: "pnpm test", outcome: "success", intent: null, messageID: "m", taskRef: "t" },
+    ])
+    const line = groups[0]!.lines[0]!
+    expect(line.sizedRuns).toBe(2)
+    expect(line.outputBytesTotal).toBe(4040)
+    expect(line.tokensEstTotal).toBe(1010)
+    expect(line.truncatedRuns).toBe(1)
+    expect(formatGrouped(groups)).toContain("· ~1010 tok")
+    const legacy = groupByTask([{ command: "pnpm test", outcome: "success", intent: null, messageID: "m", taskRef: "t" }])
+    expect(legacy[0]!.lines[0]!.sizedRuns).toBe(0)
+    expect(formatGrouped(legacy)).not.toContain(" tok")
   })
 
   test("keeps zero recorded milliseconds distinct from an absent duration", () => {

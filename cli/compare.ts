@@ -1,0 +1,143 @@
+
+/** ow compare: two sessions side by side (DB only). Deltas are b - a;
+ * a null side makes the delta null — never a fabricated 0. Alignment is
+ * by level crossing: requests needed to reach each prompt-token level. */
+
+import type { SessionMeta } from "./join"
+import type { SessionAnalysis, ToolOutputTotal } from "./context"
+
+export type NormalizedMetrics = {
+  costPerRequest: number | null
+  promptTokensPerRequest: number | null
+  reasoningShare: number | null
+  outputPerPrompt: number | null
+  cacheWritePerRequest: number | null
+}
+
+export type CompareSide = {
+  sessionID: string
+  meta: SessionMeta | null
+  totals: SessionAnalysis["totals"]
+  active: SessionAnalysis["active"]
+  compactions: number
+  crossings: { threshold: number; requestsToReach: number | null }[]
+  topToolOutput: ToolOutputTotal[]
+  normalized: NormalizedMetrics
+}
+
+export type ComparePayload = {
+  schema: 1
+  a: CompareSide
+  b: CompareSide
+  delta: {
+    cost: number | null
+    promptTokens: number | null
+    cacheHitRate: number | null
+    avgContextTokens: number | null
+    assistantRequests: number | null
+    compactions: number | null
+    normalized: NormalizedMetrics
+  }
+  levelDelta: { threshold: number; aRequestsToReach: number | null; bRequestsToReach: number | null }[]
+  /** True when both sessions' first user message texts hash identically (hint only). */
+  sameTaskHint: boolean
+  notes: string[]
+}
+
+const round6 = (v: number): number => Number(v.toFixed(6))
+const round4 = (v: number): number => Number(v.toFixed(4))
+const round2 = (v: number): number => Number(v.toFixed(2))
+
+const normalizedOf = (analysis: SessionAnalysis, meta: SessionMeta | null): NormalizedMetrics => {
+  const req = analysis.totals.assistantRequests
+  const prompt = analysis.totals.promptTokens
+  return {
+    costPerRequest: meta?.cost != null && req > 0 ? round6(meta.cost / req) : null,
+    promptTokensPerRequest: req > 0 ? round2(prompt / req) : null,
+    reasoningShare: prompt > 0 ? round4(analysis.totals.reasoningTokens / prompt) : null,
+    outputPerPrompt: prompt > 0 ? round4(analysis.totals.outputTokens / prompt) : null,
+    cacheWritePerRequest: req > 0 ? round2(analysis.totals.cacheWrite / req) : null,
+  }
+}
+
+const sideOf = (analysis: SessionAnalysis, meta: SessionMeta | null): CompareSide => ({
+  sessionID: analysis.sessionID,
+  meta,
+  totals: analysis.totals,
+  active: analysis.active,
+  compactions: analysis.compactions.length,
+  crossings: analysis.crossings.map((c) => ({ threshold: c.threshold, requestsToReach: c.requestsToReach })),
+  topToolOutput: analysis.toolOutput,
+  normalized: normalizedOf(analysis, meta),
+})
+
+const diff = (b: number | null | undefined, a: number | null | undefined): number | null =>
+  typeof a !== "number" || typeof b !== "number" || !Number.isFinite(a) || !Number.isFinite(b) ? null : b - a
+
+export const buildCompare = (a: SessionAnalysis, b: SessionAnalysis, aMeta: SessionMeta | null, bMeta: SessionMeta | null): ComparePayload => {
+  const sideA = sideOf(a, aMeta)
+  const sideB = sideOf(b, bMeta)
+  const levelDelta = sideA.crossings.map((c) => ({
+    threshold: c.threshold,
+    aRequestsToReach: c.requestsToReach,
+    bRequestsToReach: sideB.crossings.find((x) => x.threshold === c.threshold)?.requestsToReach ?? null,
+  }))
+  return {
+    schema: 1,
+    a: sideA,
+    b: sideB,
+    delta: {
+      cost: diff(bMeta?.cost, aMeta?.cost),
+      promptTokens: diff(b.totals.promptTokens, a.totals.promptTokens),
+      cacheHitRate: diff(b.totals.cacheHitRate, a.totals.cacheHitRate),
+      avgContextTokens: diff(bMeta?.avgContextTokens, aMeta?.avgContextTokens),
+      assistantRequests: diff(b.totals.assistantRequests, a.totals.assistantRequests),
+      compactions: diff(b.compactions.length, a.compactions.length),
+      normalized: {
+        costPerRequest: diff(sideB.normalized.costPerRequest, sideA.normalized.costPerRequest),
+        promptTokensPerRequest: diff(sideB.normalized.promptTokensPerRequest, sideA.normalized.promptTokensPerRequest),
+        reasoningShare: diff(sideB.normalized.reasoningShare, sideA.normalized.reasoningShare),
+        outputPerPrompt: diff(sideB.normalized.outputPerPrompt, sideA.normalized.outputPerPrompt),
+        cacheWritePerRequest: diff(sideB.normalized.cacheWritePerRequest, sideA.normalized.cacheWritePerRequest),
+      },
+    },
+    levelDelta,
+    sameTaskHint: a.firstUserSha256 !== null && a.firstUserSha256 === b.firstUserSha256,
+    notes: a.firstUserSha256 !== null && a.firstUserSha256 === b.firstUserSha256 ? ["identical first prompt; sameTaskHint is a hint, not proof of identical task"] : [],
+  }
+}
+
+const numText = (value: number | null | undefined, suffix = ""): string =>
+  value === null || value === undefined ? "n/a" : `${Number(value.toFixed(4))}${suffix}`
+const pctText = (value: number | null | undefined): string =>
+  value === null || value === undefined ? "n/a" : `${(value * 100).toFixed(1)}%`
+const signedText = (value: number | null): string => (value === null ? "n/a" : value >= 0 ? `+${numText(value)}` : numText(value))
+const signedPct = (value: number | null): string => (value === null ? "n/a" : `${value >= 0 ? "+" : ""}${(value * 100).toFixed(1)}%`)
+
+export const formatCompare = (payload: ComparePayload): string => {
+  const { a, b, delta } = payload
+  const lines: string[] = [`compare: ${a.sessionID} -> ${b.sessionID} (b - a)`]
+  lines.push(`cost: ${a.meta?.cost != null ? "$" + a.meta.cost.toFixed(4) : "n/a"} -> ${b.meta?.cost != null ? "$" + b.meta.cost.toFixed(4) : "n/a"} (Δ ${delta.cost === null ? "n/a" : (delta.cost >= 0 ? "+" : "") + "$" + delta.cost.toFixed(4)})`)
+  lines.push(`prompt tokens: ${a.totals.promptTokens} -> ${b.totals.promptTokens} (Δ ${signedText(delta.promptTokens)})`)
+  lines.push(`cache hit: ${pctText(a.totals.cacheHitRate)} -> ${pctText(b.totals.cacheHitRate)} (Δ ${signedPct(delta.cacheHitRate)})`)
+  lines.push(`avg context: ${numText(a.meta?.avgContextTokens, " tok")} -> ${numText(b.meta?.avgContextTokens, " tok")} (Δ ${delta.avgContextTokens === null ? "n/a" : signedText(delta.avgContextTokens) + " tok"})`)
+  lines.push(`cost/request: ${a.normalized.costPerRequest === null ? "n/a" : "$" + a.normalized.costPerRequest} -> ${b.normalized.costPerRequest === null ? "n/a" : "$" + b.normalized.costPerRequest} (Δ ${delta.normalized.costPerRequest === null ? "n/a" : (delta.normalized.costPerRequest >= 0 ? "+" : "") + "$" + delta.normalized.costPerRequest})`)
+  lines.push(`prompt/request: ${numText(a.normalized.promptTokensPerRequest, " tok")} -> ${numText(b.normalized.promptTokensPerRequest, " tok")} (Δ ${delta.normalized.promptTokensPerRequest === null ? "n/a" : signedText(Math.round(delta.normalized.promptTokensPerRequest)) + " tok"})`)
+  lines.push(`reasoning share: ${pctText(a.normalized.reasoningShare)} -> ${pctText(b.normalized.reasoningShare)} (Δ ${signedPct(delta.normalized.reasoningShare)})`)
+  lines.push(`output/prompt: ${numText(a.normalized.outputPerPrompt)} -> ${numText(b.normalized.outputPerPrompt)} (Δ ${signedText(delta.normalized.outputPerPrompt)})`)
+  lines.push(`cache write/request: ${numText(a.normalized.cacheWritePerRequest, " tok")} -> ${numText(b.normalized.cacheWritePerRequest, " tok")} (Δ ${delta.normalized.cacheWritePerRequest === null ? "n/a" : signedText(Math.round(delta.normalized.cacheWritePerRequest)) + " tok"})`)
+  lines.push(`requests: ${a.totals.assistantRequests} -> ${b.totals.assistantRequests} (Δ ${signedText(delta.assistantRequests)})`)
+  lines.push(`compactions: ${a.compactions} -> ${b.compactions} (Δ ${signedText(delta.compactions)})`)
+  for (const row of payload.levelDelta) {
+    lines.push(`level ${row.threshold}: A ${row.aRequestsToReach ?? "not reached"} requests · B ${row.bRequestsToReach ?? "not reached"} requests`)
+  }
+  const topLine = (label: string, side: CompareSide): string => {
+    if (side.topToolOutput.length === 0) return `${label}: none recorded`
+    const top = side.topToolOutput[0]
+    return `${label}: ${top.tool} ${top.bytes} bytes (${top.runs} runs)`
+  }
+  lines.push(topLine("top tool A", a))
+  lines.push(topLine("top tool B", b))
+  if (payload.sameTaskHint) lines.push("same task hint: identical first prompt (not proof of identical task)")
+  return lines.join("\n")
+}

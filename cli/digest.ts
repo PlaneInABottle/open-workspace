@@ -6,7 +6,7 @@
 import { readFile } from "node:fs/promises"
 
 import { formatDuration, maskText, storeWindow, windowNotice, type SinceWindow } from "./join"
-import { aggregateCommands, byRecordedTime, formatGroupBlock, type ShellRow } from "./repeats"
+import { aggregateCommands, byRecordedTime, formatByteSize, formatGroupBlock, type ShellRow } from "./repeats"
 
 export const DIGEST_SCHEMA = 1
 export const DIGEST_TOP_LIMIT = 10
@@ -25,6 +25,16 @@ export type DigestMetrics = {
   sleepRecords: number
   /** sleepMs / totalDurationMs; null when nothing carried a duration. */
   sleepShare: number | null
+  /** Sum of non-null outputBytes over sized records (0 when none sized). */
+  outputBytes: number
+  /** Sum of non-null outputChars over sized records (0 when none sized). */
+  outputChars: number
+  /** Sum of non-null inputBytes over sized records (0 when none sized). */
+  inputBytes: number
+  /** Sum of non-null tokensEst (estimate, bytes/4 at the producer). */
+  tokensEst: number
+  sizedRecords: number
+  truncatedRecords: number
 }
 
 export type DigestTopEntry = {
@@ -38,15 +48,65 @@ export type DigestTopEntry = {
   transitions: number
   workdirs: number
   primaryWorkdir: string
+  outputBytes: number
+  outputChars: number
+  inputBytes: number
+  tokensEst: number
+  sizedRuns: number
+  truncatedRuns: number
 }
 
-export type Digest = { metrics: DigestMetrics; top: DigestTopEntry[] }
+export type DigestTopOutputEntry = {
+  command: string
+  count: number
+  outputBytes: number
+  outputChars: number
+  inputBytes: number
+  tokensEst: number
+  truncatedRuns: number
+}
+
+export type DigestByAgent = {
+  agent: string
+  records: number
+  failures: number
+  sizedRecords: number
+  outputBytes: number
+  outputChars: number
+  inputBytes: number
+  tokensEst: number
+  totalDurationMs: number
+}
+
+export type DigestByModel = {
+  model: string
+  records: number
+  failures: number
+  sizedRecords: number
+  outputBytes: number
+  outputChars: number
+  inputBytes: number
+  tokensEst: number
+  totalDurationMs: number
+}
+
+/** Store coverage for the digested rows: first/last record timestamps among
+ * the rows (null when none carried one), the ring dropped total, and the
+ * fraction of rows carrying outputBytes (null when there are no rows). */
+export type DigestCoverage = {
+  firstTimestamp: string | null
+  lastTimestamp: string | null
+  droppedRecords: number
+  sizedCoverage: number | null
+}
+
+export type Digest = { metrics: DigestMetrics; top: DigestTopEntry[]; topOutput: DigestTopOutputEntry[]; byAgent: DigestByAgent[]; byModel: DigestByModel[]; coverage: DigestCoverage }
 
 /** First word is exactly `sleep` (`sleep 30`, `sleep 0.5`); wrappers such as
  * `timeout 5 sleep 30` are not counted, by the stated rule. */
 export const isSleepCommand = (command: string): boolean => /^sleep(?:\s|$)/.test(command.trimStart())
 
-export const digestOf = (rows: ShellRow[], topLimit = DIGEST_TOP_LIMIT): Digest => {
+export const digestOf = (rows: ShellRow[], topLimit = DIGEST_TOP_LIMIT, extra: { droppedRecords?: number } = {}): Digest => {
   const aggregates = aggregateCommands(rows)
   let totalDurationMs = 0
   let untimed = 0
@@ -54,11 +114,23 @@ export const digestOf = (rows: ShellRow[], topLimit = DIGEST_TOP_LIMIT): Digest 
   let errors = 0
   let retries = 0
   let retryTransitions = 0
+  let outputBytes = 0
+  let outputChars = 0
+  let inputBytes = 0
+  let tokensEst = 0
+  let sizedRecords = 0
+  let truncatedRecords = 0
   for (const group of aggregates) {
     totalDurationMs += group.durationMs
     untimed += group.untimed
     failures += group.failures
     errors += group.errors
+    outputBytes += group.outputBytes
+    outputChars += group.outputChars
+    inputBytes += group.inputBytes
+    tokensEst += group.tokensEst
+    sizedRecords += group.sizedRuns
+    truncatedRecords += group.truncatedRuns
     if (group.transitions > 0) {
       retries += 1
       retryTransitions += group.transitions
@@ -83,6 +155,55 @@ export const digestOf = (rows: ShellRow[], topLimit = DIGEST_TOP_LIMIT): Digest 
       transitions: group.transitions,
       workdirs: group.workdirs,
       primaryWorkdir: group.primaryWorkdir,
+      outputBytes: group.outputBytes,
+      outputChars: group.outputChars,
+      inputBytes: group.inputBytes,
+      tokensEst: group.tokensEst,
+      sizedRuns: group.sizedRuns,
+      truncatedRuns: group.truncatedRuns,
+    }))
+  const byAgentMap = new Map<string, DigestByAgent>()
+  for (const row of rows) {
+    const agent = row.agent
+    if (agent === null || agent === undefined) continue
+    const entry = byAgentMap.get(agent) ?? { agent: maskText(agent), records: 0, failures: 0, sizedRecords: 0, outputBytes: 0, outputChars: 0, inputBytes: 0, tokensEst: 0, totalDurationMs: 0 }
+    entry.records += 1
+    if (row.exitCode !== null && row.exitCode !== 0) entry.failures += 1
+    if (row.outputBytes != null) { entry.sizedRecords += 1; entry.outputBytes += row.outputBytes }
+    if (row.outputChars != null) entry.outputChars += row.outputChars
+    if (row.inputBytes != null) entry.inputBytes += row.inputBytes
+    if (row.tokensEst != null) entry.tokensEst += row.tokensEst
+    if (row.durationMs !== null) entry.totalDurationMs += row.durationMs
+    byAgentMap.set(agent, entry)
+  }
+  const byAgent: DigestByAgent[] = [...byAgentMap.values()].sort((a, b) => b.records - a.records || b.totalDurationMs - a.totalDurationMs || (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0))
+  const byModelMap = new Map<string, DigestByModel>()
+  for (const row of rows) {
+    const model = row.model
+    if (model === null || model === undefined) continue
+    const entry = byModelMap.get(model) ?? { model: maskText(model), records: 0, failures: 0, sizedRecords: 0, outputBytes: 0, outputChars: 0, inputBytes: 0, tokensEst: 0, totalDurationMs: 0 }
+    entry.records += 1
+    if (row.exitCode !== null && row.exitCode !== 0) entry.failures += 1
+    if (row.outputBytes != null) { entry.sizedRecords += 1; entry.outputBytes += row.outputBytes }
+    if (row.outputChars != null) entry.outputChars += row.outputChars
+    if (row.inputBytes != null) entry.inputBytes += row.inputBytes
+    if (row.tokensEst != null) entry.tokensEst += row.tokensEst
+    if (row.durationMs !== null) entry.totalDurationMs += row.durationMs
+    byModelMap.set(model, entry)
+  }
+  const byModel: DigestByModel[] = [...byModelMap.values()].sort((a, b) => b.records - a.records || b.totalDurationMs - a.totalDurationMs || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))
+  const topOutput: DigestTopOutputEntry[] = [...aggregates]
+    .filter((group) => group.sizedRuns > 0)
+    .sort((a, b) => b.outputBytes - a.outputBytes || b.count - a.count || (a.command < b.command ? -1 : a.command > b.command ? 1 : 0))
+    .slice(0, topLimit)
+    .map((group): DigestTopOutputEntry => ({
+      command: group.command,
+      count: group.count,
+      outputBytes: group.outputBytes,
+      outputChars: group.outputChars,
+      inputBytes: group.inputBytes,
+      tokensEst: group.tokensEst,
+      truncatedRuns: group.truncatedRuns,
     }))
   return {
     metrics: {
@@ -100,8 +221,23 @@ export const digestOf = (rows: ShellRow[], topLimit = DIGEST_TOP_LIMIT): Digest 
       sleepMs,
       sleepRecords,
       sleepShare: totalDurationMs > 0 ? sleepMs / totalDurationMs : null,
+      outputBytes,
+      outputChars,
+      inputBytes,
+      tokensEst,
+      sizedRecords,
+      truncatedRecords,
     },
     top,
+    topOutput,
+    byAgent,
+    byModel,
+    coverage: {
+      firstTimestamp: (() => { let m = Number.POSITIVE_INFINITY; for (const r of rows) if (Number.isFinite(r.at)) m = Math.min(m, r.at); return m === Number.POSITIVE_INFINITY ? null : new Date(m).toISOString() })(),
+      lastTimestamp: (() => { let m = Number.NEGATIVE_INFINITY; for (const r of rows) if (Number.isFinite(r.at)) m = Math.max(m, r.at); return m === Number.NEGATIVE_INFINITY ? null : new Date(m).toISOString() })(),
+      droppedRecords: extra.droppedRecords ?? 0,
+      sizedCoverage: rows.length > 0 ? Number((sizedRecords / rows.length).toFixed(4)) : null,
+    },
   }
 }
 
@@ -115,7 +251,16 @@ export type DigestDelta = {
   retries: number | null
   retryTransitions: number | null
   sleepMs: number | null
+  outputBytes: number | null
+  outputChars: number | null
+  inputBytes: number | null
+  tokensEst: number | null
+  sizedRecords: number | null
+  truncatedRecords: number | null
   top: { command: string; count: number | null; durationMs: number | null }[]
+  topOutput: { command: string; outputBytes: number | null }[]
+  byAgent: { agent: string; records: number | null; failures: number | null; sizedRecords: number | null; outputBytes: number | null; outputChars: number | null; inputBytes: number | null; tokensEst: number | null; totalDurationMs: number | null }[]
+  byModel: { model: string; records: number | null; failures: number | null; sizedRecords: number | null; outputBytes: number | null; outputChars: number | null; inputBytes: number | null; tokensEst: number | null; totalDurationMs: number | null }[]
 }
 
 export type DigestBaseline = { path: string; delta: DigestDelta }
@@ -168,6 +313,14 @@ export const digestDelta = (current: Digest, baseline: Record<string, unknown>):
       durationMs: baseDuration === null ? null : entry.durationMs - baseDuration,
     }
   })
+  const baseTopOutput = Array.isArray(baseline.topOutput)
+    ? baseline.topOutput.map((entry) => asRecord(entry)).filter((entry): entry is Record<string, unknown> => entry !== null)
+    : []
+  const topOutput = current.topOutput.map((entry) => {
+    const match = baseTopOutput.find((candidate) => candidate.command === entry.command)
+    const baseBytes = match ? numAt(match.outputBytes) : null
+    return { command: entry.command, outputBytes: baseBytes === null ? null : entry.outputBytes - baseBytes }
+  })
   return {
     records: diff("records"),
     groups: diff("groups"),
@@ -176,7 +329,30 @@ export const digestDelta = (current: Digest, baseline: Record<string, unknown>):
     retries: diff("retries"),
     retryTransitions: diff("retryTransitions"),
     sleepMs: diff("sleepMs"),
+    outputBytes: diff("outputBytes"),
+    outputChars: diff("outputChars"),
+    inputBytes: diff("inputBytes"),
+    tokensEst: diff("tokensEst"),
+    sizedRecords: diff("sizedRecords"),
+    truncatedRecords: diff("truncatedRecords"),
     top,
+    topOutput,
+    byAgent: (() => {
+      const baseList = Array.isArray(baseline.byAgent) ? baseline.byAgent.map((e) => asRecord(e)).filter((e): e is Record<string, unknown> => e !== null) : []
+      return current.byAgent.map((entry) => {
+        const match = baseList.find((c) => c.agent === entry.agent)
+        const d = (key: keyof DigestByAgent): number | null => { const v = match ? numAt(match[key]) : null; return v === null ? null : entry[key] - v }
+        return { agent: entry.agent, records: d("records"), failures: d("failures"), sizedRecords: d("sizedRecords"), outputBytes: d("outputBytes"), outputChars: d("outputChars"), inputBytes: d("inputBytes"), tokensEst: d("tokensEst"), totalDurationMs: d("totalDurationMs") }
+      })
+    })(),
+    byModel: (() => {
+      const baseList = Array.isArray(baseline.byModel) ? baseline.byModel.map((e) => asRecord(e)).filter((e): e is Record<string, unknown> => e !== null) : []
+      return current.byModel.map((entry) => {
+        const match = baseList.find((c) => c.model === entry.model)
+        const d = (key: keyof DigestByModel): number | null => { const v = match ? numAt(match[key]) : null; return v === null ? null : entry[key] - v }
+        return { model: entry.model, records: d("records"), failures: d("failures"), sizedRecords: d("sizedRecords"), outputBytes: d("outputBytes"), outputChars: d("outputChars"), inputBytes: d("inputBytes"), tokensEst: d("tokensEst"), totalDurationMs: d("totalDurationMs") }
+      })
+    })(),
   }
 }
 
@@ -193,6 +369,23 @@ export const formatDigest = (digest: Digest, window: SinceWindow | null, store: 
     `retries: ${m.retries} groups, ${m.retryTransitions} transitions`,
     `sleep: ${formatDuration(m.sleepMs)} in ${m.sleepRecords} records (${percent(m.sleepShare)} of recorded time)`,
   ]
+  if (m.sizedRecords > 0) {
+    lines.push(`output: ~${m.tokensEst} tok (${formatByteSize(m.outputBytes)}) across ${m.sizedRecords} sized records (${m.truncatedRecords} truncated)`)
+  }
+  if (digest.byAgent.length > 0) {
+    lines.push("agents:")
+    for (const entry of digest.byAgent) {
+      const size = entry.sizedRecords > 0 ? ` · ~${entry.tokensEst} tok (${formatByteSize(entry.outputBytes)})` : ""
+      lines.push(`  ${entry.agent}: ${entry.records} records, fail ${entry.failures}, ${entry.totalDurationMs > 0 ? formatDuration(entry.totalDurationMs) : "untimed"}${size}`)
+    }
+  }
+  if (digest.byModel.length > 0) {
+    lines.push("models:")
+    for (const entry of digest.byModel) {
+      const size = entry.sizedRecords > 0 ? ` · ~${entry.tokensEst} tok (${formatByteSize(entry.outputBytes)})` : ""
+      lines.push(`  ${entry.model}: ${entry.records} records, fail ${entry.failures}, ${entry.totalDurationMs > 0 ? formatDuration(entry.totalDurationMs) : "untimed"}${size}`)
+    }
+  }
   if (digest.top.length === 0) {
     lines.push(`no command groups ${storeWindow(store, window)}`)
   } else {
@@ -208,6 +401,26 @@ export const formatDigest = (digest: Digest, window: SinceWindow | null, store: 
     lines.push(`  retries: ${signed(m.retries, baseline.delta.retries)}`)
     lines.push(`  transitions: ${signed(m.retryTransitions, baseline.delta.retryTransitions)}`)
     lines.push(`  sleep: ${signedDuration(m.sleepMs, baseline.delta.sleepMs)}`)
+    lines.push(`  output bytes: ${signed(m.outputBytes, baseline.delta.outputBytes)}`)
+    lines.push(`  output est tokens: ${signed(m.tokensEst, baseline.delta.tokensEst)}`)
+    if (baseline.delta.topOutput.length > 0) {
+      lines.push("  top output:")
+      for (const entry of baseline.delta.topOutput) {
+        lines.push(`    ${entry.command}: ${entry.outputBytes === null ? "baseline field absent" : deltaText(entry.outputBytes) + " bytes"}`)
+      }
+    }
+    if (baseline.delta.byAgent.length > 0) {
+      lines.push("  agents:")
+      for (const entry of baseline.delta.byAgent) {
+        lines.push(`    ${entry.agent}: ${entry.records === null ? "baseline field absent" : deltaText(entry.records) + " records"}`)
+      }
+    }
+    if (baseline.delta.byModel.length > 0) {
+      lines.push("  models:")
+      for (const entry of baseline.delta.byModel) {
+        lines.push(`    ${entry.model}: ${entry.records === null ? "baseline field absent" : deltaText(entry.records) + " records"}`)
+      }
+    }
     if (baseline.delta.top.length > 0) {
       lines.push("  top:")
       for (const entry of baseline.delta.top) {
@@ -246,6 +459,10 @@ export const toDigestJson = (
     dir: options.dir === null ? null : maskText(options.dir),
     metrics: digest.metrics,
     top: digest.top,
+    topOutput: digest.topOutput,
+    byAgent: digest.byAgent,
+    byModel: digest.byModel,
+    coverage: digest.coverage,
   }
   if (options.baseline) payload.baseline = options.baseline
   return payload

@@ -27,7 +27,7 @@ describe("cli routing", () => {
     }
     expect(text).toContain("0 ok, 1 structural error, 2 usage error")
     expect(text).toContain("30m|3h|1d|1w")
-    expect(text).toContain("doctor/show/meta/sessions/reads/repeats/retries/digest/version")
+    expect(text).toContain("doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/version")
     for (const dropped of ["\n  up ", "\n  restart ", "\n  down ", "reconcile", "\n  ps ", "\n  logs ", "init", "render", "where", "ow.yaml"]) {
       expect(text).not.toContain(dropped)
     }

@@ -8,7 +8,7 @@ import { join } from "node:path"
 
 import { run } from "./cli"
 import { digestDelta, digestOf, isSleepCommand } from "./digest"
-import { parseShellRows, repeats, retries } from "./repeats"
+import { parseShellLog, parseShellRows, repeats, retries } from "./repeats"
 
 type Row = {
   t?: string
@@ -110,6 +110,74 @@ describe("digest metrics", () => {
     expect(untimedOnly.metrics.sleepRecords).toBe(1)
   })
 
+  test("legacy rows without size stats: sizedRecords 0 and empty topOutput (never fabricated)", () => {
+    expect(digest.metrics.sizedRecords).toBe(0)
+    expect(digest.metrics.outputBytes).toBe(0)
+    expect(digest.metrics.tokensEst).toBe(0)
+    expect(digest.metrics.truncatedRecords).toBe(0)
+    expect(digest.topOutput).toEqual([])
+    const sized = digestOf(parseShellRows([
+      JSON.stringify({ timestamp: "2026-10-01T10:00:00.000Z", sessionID: "s", command: "big", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10, outputBytes: 4000, tokensEst: 1000, truncated: true, inputBytes: 3 }),
+      JSON.stringify({ timestamp: "2026-10-01T10:01:00.000Z", sessionID: "s", command: "small", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10, outputBytes: 40, tokensEst: 10, truncated: false, inputBytes: 5 }),
+      JSON.stringify({ timestamp: "2026-10-01T10:02:00.000Z", sessionID: "s", command: "legacy", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10 }),
+    ].join("\n")))
+    expect(sized.metrics.sizedRecords).toBe(2)
+    expect(sized.metrics.outputBytes).toBe(4040)
+    expect(sized.metrics.tokensEst).toBe(1010)
+    expect(sized.metrics.truncatedRecords).toBe(1)
+    expect(sized.topOutput).toEqual([
+      { command: "big", count: 1, outputBytes: 4000, outputChars: 0, inputBytes: 3, tokensEst: 1000, truncatedRuns: 1 },
+      { command: "small", count: 1, outputBytes: 40, outputChars: 0, inputBytes: 5, tokensEst: 10, truncatedRuns: 0 },
+    ])
+    // baseline without the new fields reads absent, never 0
+    const delta = digestDelta(sized, { schema: 1, metrics: { records: 1 }, top: [], topOutput: [{ command: "big", outputBytes: 3000 }] })
+    expect(delta.outputBytes).toBeNull()
+    expect(delta.topOutput).toEqual([{ command: "big", outputBytes: 1000 }, { command: "small", outputBytes: null }])
+  })
+
+  test("byAgent: per-agent records/failures/sizes/duration; agentless rows excluded; old baseline absent", () => {
+    const rows = [
+      JSON.stringify({ timestamp: "2026-10-01T10:00:00.000Z", sessionID: "s", command: "a", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 100, agent: "build", outputBytes: 400, tokensEst: 100 }),
+      JSON.stringify({ timestamp: "2026-10-01T10:01:00.000Z", sessionID: "s", command: "b", workdir: "/w", outcome: "failure", exitCode: 2, durationMs: 50, agent: "build" }),
+      JSON.stringify({ timestamp: "2026-10-01T10:02:00.000Z", sessionID: "s", command: "c", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10, agent: "explore", outputBytes: 40, tokensEst: 10, truncated: true }),
+      JSON.stringify({ timestamp: "2026-10-01T10:03:00.000Z", sessionID: "s", command: "d", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10 }),
+    ]
+    const d = digestOf(parseShellRows(rows.join("\n")))
+    expect(d.byAgent).toEqual([
+      { agent: "build", records: 2, failures: 1, sizedRecords: 1, outputBytes: 400, outputChars: 0, inputBytes: 0, tokensEst: 100, totalDurationMs: 150 },
+      { agent: "explore", records: 1, failures: 0, sizedRecords: 1, outputBytes: 40, outputChars: 0, inputBytes: 0, tokensEst: 10, totalDurationMs: 10 },
+    ])
+    expect(digest.byAgent).toEqual([])
+    const deltaOld = digestDelta(d, { schema: 1, metrics: { records: 1 }, top: [] })
+    expect(deltaOld.byAgent[0].records).toBeNull()
+    expect(deltaOld.byAgent[0].outputBytes).toBeNull()
+    const deltaNew = digestDelta(d, { schema: 1, metrics: {}, top: [], byAgent: [{ agent: "build", records: 1, failures: 0, sizedRecords: 0, outputBytes: 100, tokensEst: 25, totalDurationMs: 50 }] })
+    expect(deltaNew.byAgent[0]).toEqual({ agent: "build", records: 1, failures: 1, sizedRecords: 1, outputBytes: 300, outputChars: null, inputBytes: null, tokensEst: 75, totalDurationMs: 100 })
+    expect(deltaNew.byAgent[1].records).toBeNull()
+  })
+
+  test("byModel + outputChars/inputBytes threading (Turkish bytes>chars) + coverage with droppedRecords", () => {
+    const rows = [
+      JSON.stringify({ timestamp: "2026-10-01T10:00:00.000Z", sessionID: "s", command: "a", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 100, agent: "build", model: "model-a", outputBytes: 6, outputChars: 5, tokensEst: 2, inputBytes: 2 }),
+      JSON.stringify({ timestamp: "2026-10-01T11:00:00.000Z", sessionID: "s", command: "b", workdir: "/w", outcome: "failure", exitCode: 1, durationMs: 50, agent: "build", model: "model-a" }),
+      JSON.stringify({ timestamp: "2026-10-01T12:00:00.000Z", sessionID: "s", command: "c", workdir: "/w", outcome: "success", exitCode: 0, durationMs: 10, agent: "explore" }),
+    ]
+    const text = JSON.stringify({ kind: "truncated", dropped: 1234, at: "2026-10-01T09:00:00.000Z", cap: { lines: 1, bytes: 1 } }) + "\n" + rows.join("\n")
+    const parsed = parseShellLog(text)
+    expect(parsed.droppedRecords).toBe(1234)
+    const d = digestOf(parsed.rows, undefined, { droppedRecords: parsed.droppedRecords })
+    expect(d.metrics.outputChars).toBe(5)
+    expect(d.metrics.inputBytes).toBe(2)
+    expect(d.byModel).toEqual([{ model: "model-a", records: 2, failures: 1, sizedRecords: 1, outputBytes: 6, outputChars: 5, inputBytes: 2, tokensEst: 2, totalDurationMs: 150 }])
+    expect(d.coverage).toEqual({ firstTimestamp: "2026-10-01T10:00:00.000Z", lastTimestamp: "2026-10-01T12:00:00.000Z", droppedRecords: 1234, sizedCoverage: 0.3333 })
+    expect(digestOf([]).byModel).toEqual([])
+    expect(digestOf([]).coverage).toEqual({ firstTimestamp: null, lastTimestamp: null, droppedRecords: 0, sizedCoverage: null })
+    const delta = digestDelta(d, { schema: 1, metrics: {}, top: [], byModel: [{ model: "model-a", records: 1, failures: 0, sizedRecords: 1, outputBytes: 1, outputChars: 1, tokensEst: 1, totalDurationMs: 50 }] })
+    expect(delta.byModel[0].records).toBe(1)
+    expect(delta.byModel[0].outputBytes).toBe(5)
+    expect(delta.byAgent[0].records).toBeNull()
+  })
+
   test("top: duration desc, then count desc, then command; capped at 10 with the repeats line fields", () => {
     expect(digest.top.map((entry) => entry.command)).toEqual([
       "sleep 30", "pnpm test", "git status", "sleep 0.5", "timeout 5 sleep 30", "flake", "deploy --now",
@@ -186,7 +254,7 @@ describe("digest CLI", () => {
     const result = await captureRun(["digest", "--json", "--log", path])
     expect(result.code).toBe(0)
     const payload = JSON.parse(result.out) as Record<string, unknown>
-    expect(Object.keys(payload)).toEqual(["schema", "generatedAt", "window", "dir", "metrics", "top"])
+    expect(Object.keys(payload)).toEqual(["schema", "generatedAt", "window", "dir", "metrics", "top", "topOutput", "byAgent", "byModel", "coverage"])
     expect(payload["schema"]).toBe(1)
     expect(typeof payload["generatedAt"]).toBe("string")
     expect(Number.isNaN(Date.parse(String(payload["generatedAt"])))).toBe(false)
@@ -195,9 +263,10 @@ describe("digest CLI", () => {
     expect(Object.keys(payload["metrics"] as object)).toEqual([
       "records", "distinctCommands", "groups", "totalDurationMs", "untimed", "failures", "errors",
       "retries", "retryTransitions", "sleepMs", "sleepRecords", "sleepShare",
+      "outputBytes", "outputChars", "inputBytes", "tokensEst", "sizedRecords", "truncatedRecords",
     ])
     const top = (payload["top"] as Record<string, unknown>[])[0]
-    expect(Object.keys(top)).toEqual(["command", "count", "durationMs", "untimed", "failures", "transitions", "workdirs", "primaryWorkdir"])
+    expect(Object.keys(top)).toEqual(["command", "count", "durationMs", "untimed", "failures", "transitions", "workdirs", "primaryWorkdir", "outputBytes", "outputChars", "inputBytes", "tokensEst", "sizedRuns", "truncatedRuns"])
     expect(result.out).not.toContain("window:")
   })
 
@@ -233,7 +302,7 @@ describe("digest CLI", () => {
     expect(human.out).toContain("git status: baseline field absent (count and duration)")
     const json = await captureRun(["digest", "--json", "--log", path, "--baseline", baselinePath])
     const payload = JSON.parse(json.out) as { baseline: { path: string, delta: Record<string, unknown> } }
-    expect(Object.keys(payload)).toEqual(["schema", "generatedAt", "window", "dir", "metrics", "top", "baseline"])
+    expect(Object.keys(payload)).toEqual(["schema", "generatedAt", "window", "dir", "metrics", "top", "topOutput", "byAgent", "byModel", "coverage", "baseline"])
     expect(payload.baseline.path).toBe(baselinePath)
     expect(payload.baseline.delta["records"]).toBe(4)
     expect(payload.baseline.delta["retries"]).toBeNull()

@@ -28,6 +28,17 @@ export type ShellRow = {
   outcome: string | null
   /** Numeric duration only (>= 0); null when the record is untimed. */
   durationMs: number | null
+  /** Full raw-output size in UTF-8 bytes; null on legacy records (never 0). */
+  outputBytes: number | null
+  /** Full raw-output character length; null when the record carries none. */
+  outputChars: number | null
+  /** Estimated output tokens (bytes/4); null when the record carries none. */
+  tokensEst: number | null
+  /** Byte length of the command (shell) or redacted args (tool-call). */
+  inputBytes: number | null
+  truncated: boolean | null
+  agent: string | null
+  model: string | null
 }
 
 const numeric = (value: unknown): number | null =>
@@ -38,9 +49,26 @@ const durationOf = (value: unknown): number | null => {
   return ms !== null && ms >= 0 ? ms : null
 }
 
+const sizeOf = (value: unknown): number | null => {
+  const n = numeric(value)
+  return n !== null && n >= 0 ? n : null
+}
+
+const boolOf = (value: unknown): boolean | null => (typeof value === "boolean" ? value : null)
+
+/** Human byte size for the size suffix; integers stay exact under 1 KiB. */
+export const formatByteSize = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MiB`
+}
+
 /** One log parse: the repeatable shell rows plus the count of session-shaped
- * rows this reader could not render (a producer-shape change). */
-export type ShellLogParse = { rows: ShellRow[]; invalid: number }
+ * rows this reader could not render (a producer-shape change), and the ring's
+ * running dropped total from the first truncated marker (the newest trim
+ * rewrites the file head, so the first marker supersedes any older one;
+ * 0 when the log carries no marker). */
+export type ShellLogParse = { rows: ShellRow[]; invalid: number; droppedRecords: number }
 
 /** Shell records from the log: string command + string workdir only, `ow`
  * self-invocations skipped (the same command-position check `last` uses), then
@@ -53,6 +81,7 @@ export const parseShellLog = (
   const cutoff = options.sinceMs ? (options.now ?? Date.now()) - options.sinceMs : null
   const rows: ShellRow[] = []
   let invalid = 0
+  let droppedRecords = 0
   let order = 0
   for (const line of logText.split("\n")) {
     if (!line.trim()) continue
@@ -63,6 +92,10 @@ export const parseShellLog = (
       record = parsed as Record<string, unknown>
     } catch {
       continue
+    }
+    if (record.kind === "truncated" && droppedRecords === 0) {
+      const dropped = numeric(record.dropped)
+      if (dropped !== null && dropped >= 0) droppedRecords = dropped
     }
     // A session row in no known shape is counted, not silently dropped: the
     // CLI fails loudly when nothing renderable is left.
@@ -87,9 +120,16 @@ export const parseShellLog = (
       exitCode: numeric(record.exitCode),
       outcome: typeof record.outcome === "string" ? record.outcome : null,
       durationMs: durationOf(record.durationMs),
+      outputBytes: sizeOf(record.outputBytes),
+      outputChars: sizeOf(record.outputChars),
+      tokensEst: sizeOf(record.tokensEst),
+      inputBytes: sizeOf(record.inputBytes),
+      truncated: boolOf(record.truncated),
+      agent: typeof record.agent === "string" && record.agent.length > 0 ? record.agent : null,
+      model: typeof record.model === "string" && record.model.length > 0 ? record.model : null,
     })
   }
-  return { rows, invalid }
+  return { rows, invalid, droppedRecords }
 }
 
 /** Row-only view for callers that do not need the shape count (tests). */
@@ -129,17 +169,41 @@ type Base = {
   count: number
   durationMs: number
   untimed: number
+  /** Sum of non-null outputBytes; legacy records contribute nothing. */
+  outputBytes: number
+  /** Sum of non-null outputChars; legacy records contribute nothing. */
+  outputChars: number
+  /** Sum of non-null inputBytes (command/args bytes); 0 when none carried. */
+  inputBytes: number
+  /** Sum of non-null tokensEst (an estimate, bytes/4 at the producer). */
+  tokensEst: number
+  sizedRuns: number
+  truncatedRuns: number
 }
 
 const baseOf = (raw: string, rows: ShellRow[]): Base => {
   let durationMs = 0
   let untimed = 0
+  let outputBytes = 0
+  let outputChars = 0
+  let inputBytes = 0
+  let tokensEst = 0
+  let sizedRuns = 0
+  let truncatedRuns = 0
   for (const row of rows) {
     if (row.durationMs === null) untimed += 1
     else durationMs += row.durationMs
+    if (row.outputBytes != null) {
+      sizedRuns += 1
+      outputBytes += row.outputBytes
+    }
+    if (row.outputChars != null) outputChars += row.outputChars
+    if (row.inputBytes != null) inputBytes += row.inputBytes
+    if (row.tokensEst != null) tokensEst += row.tokensEst
+    if (row.truncated === true) truncatedRuns += 1
   }
   const stats = dirStats(rows)
-  return { command: maskCommand(raw), ...stats, primaryWorkdir: maskText(stats.primaryWorkdir), count: rows.length, durationMs, untimed }
+  return { command: maskCommand(raw), ...stats, primaryWorkdir: maskText(stats.primaryWorkdir), count: rows.length, durationMs, untimed, outputBytes, outputChars, inputBytes, tokensEst, sizedRuns, truncatedRuns }
 }
 
 const byCommand = (rows: ShellRow[]): [string, ShellRow[]][] => {
@@ -255,6 +319,12 @@ export const repeats = (rows: ShellRow[], limit = DEFAULT_GROUP_LIMIT): RepeatsR
     count: group.count,
     durationMs: group.durationMs,
     untimed: group.untimed,
+    outputBytes: group.outputBytes,
+    outputChars: group.outputChars,
+    inputBytes: group.inputBytes,
+    tokensEst: group.tokensEst,
+    sizedRuns: group.sizedRuns,
+    truncatedRuns: group.truncatedRuns,
     failures: group.failures,
     errors: group.errors,
     firstSeen: group.firstSeen,
@@ -292,6 +362,12 @@ export const retries = (rows: ShellRow[], limit = DEFAULT_GROUP_LIMIT): RetriesR
       count: group.count,
       durationMs: group.durationMs,
       untimed: group.untimed,
+      outputBytes: group.outputBytes,
+      outputChars: group.outputChars,
+      inputBytes: group.inputBytes,
+      tokensEst: group.tokensEst,
+      sizedRuns: group.sizedRuns,
+      truncatedRuns: group.truncatedRuns,
       failures: group.failures,
       successes: group.successes,
       transitions: group.transitions,
@@ -311,7 +387,8 @@ const headerOf = (verb: string, totals: { records: number; groups: number }, win
  * group with no recorded duration says `untimed`, never a fabricated `0ms`. */
 export const formatGroupBlock = (group: Base & { failures: number }): string[] => {
   const duration = group.untimed === group.count ? "untimed" : formatDuration(group.durationMs)
-  const head = `${group.count}x  ${duration}  fail ${group.failures}  ${group.primaryWorkdir}${group.workdirs > 1 ? ` +${group.workdirs - 1} dirs` : ""}`
+  const size = group.sizedRuns > 0 ? ` · ~${group.tokensEst} tok (${formatByteSize(group.outputBytes)})` : ""
+  const head = `${group.count}x  ${duration}  fail ${group.failures}  ${group.primaryWorkdir}${group.workdirs > 1 ? ` +${group.workdirs - 1} dirs` : ""}${size}`
   return [head, group.command]
 }
 

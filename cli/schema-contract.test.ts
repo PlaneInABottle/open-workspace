@@ -89,6 +89,23 @@ describe("fixture shape (what the readers depend on)", () => {
       expect(typeof record.excerpt).toBe("string")
     }
     expect(shell.some((record) => typeof record.callID === "string" && typeof record.projectID === "string")).toBe(true)
+    // Size stats are additive: legacy shell rows carry none (read as null,
+    // never 0); the sized rows carry numeric/boolean fields.
+    const sizedShell = shell.filter((record) => "outputBytes" in record)
+    expect(sizedShell.length).toBeGreaterThan(0)
+    for (const record of sizedShell) {
+      expect(typeof record.outputBytes).toBe("number")
+      expect(typeof record.tokensEst).toBe("number")
+      expect(typeof record.inputBytes).toBe("number")
+      expect(typeof record.truncated).toBe("boolean")
+    }
+    // Producer-realistic sized shell row: bounded-excerpt marker present,
+    // excerpt within the 2 KiB success budget, truncated consistent.
+    const sized = sizedShell.find((record) => record.outputBytes === 4800)
+    expect(sized).toBeDefined()
+    expect(String(sized?.excerpt)).toContain("orta kesildi")
+    expect(Buffer.byteLength(String(sized?.excerpt), "utf8")).toBeLessThanOrEqual(2048)
+    expect(sized?.truncated).toBe(true)
 
     const edits = records.filter((record) => kindOf(record) === "file-edit")
     expect(edits.map((record) => record.tool)).toEqual(expect.arrayContaining(["edit", "patch"]))
@@ -106,6 +123,18 @@ describe("fixture shape (what the readers depend on)", () => {
       expect(() => JSON.parse(String(record.result))).not.toThrow()
       expect(typeof record.outcome).toBe("string")
     }
+    const sizedTools = toolCalls.filter((record) => "outputBytes" in record)
+    expect(sizedTools.length).toBeGreaterThan(0)
+    for (const record of sizedTools) {
+      expect(typeof record.outputBytes).toBe("number")
+      expect(typeof record.tokensEst).toBe("number")
+      expect(typeof record.truncated).toBe("boolean")
+    }
+    // Tool-call outputBytes is the result TEXT byte length (content text +
+    // newline), never the JSON wrapper bytes.
+    const sizedTool = sizedTools[0]
+    expect(sizedTool.outputBytes).toBe(Buffer.byteLength("export const app = 1\n", "utf8"))
+    expect(sizedTool.outputChars).toBe(21)
 
     const permissions = records.filter((record) => kindOf(record) === "permission")
     expect(permissions.length).toBeGreaterThan(0)

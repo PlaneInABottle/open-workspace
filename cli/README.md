@@ -2,7 +2,8 @@
 
 `ow` is the shell-observer command line: session analysis
 (`sessions/show/meta/reads/last/doctor`), shell-log aggregates
-(`repeats/retries/digest`) plus build identity (`version`).
+(`repeats/retries/digest`), DB-only context growth and two-session
+comparison (`context`/`compare`) plus build identity (`version`).
 Read-only, non-interactive; it supervises nothing — compose owns
 runtime now. The observer hooks that feed it live in the opencode plugin directory
 (`~/.config/opencode/opencode-plugins/shell-observer/` — `index.ts` +
@@ -106,6 +107,10 @@ The sidecar record carries `messageID` (null for old rows), which keys into Open
 ./ow digest --json --since 7d
 # session account / reads
 ./ow meta <sessionID>
+# per-request context growth, compaction windows, level crossings, cache bands (DB only)
+./ow context <sessionID> [--levels 50k,200k] [--series]
+# two-session delta (b - a), aligned by level crossings (DB only)
+./ow compare <sessionA> <sessionB>
 ./ow reads <sessionID> [--since 1d]
 # machine output (stable English keys) for show/meta/sessions/reads
 ./ow show <sessionID> --json
@@ -213,11 +218,147 @@ the masked `command` beside the same fields in the key order above. Exits:
 0 ok, 1 unreadable log, 2 usage (bad `-n`, unknown flag, a session positional,
 `--db`). An empty result states the store and the window.
 
+`ow meta` also reports per-request context aggregates over the assistants
+that carry tokens (`avgContextTokens`, `maxContextTokens`, `cacheHitRate` =
+cacheRead / (input+cacheRead+cacheWrite), summed; 4-decimal in JSON, `null`
+when no tokened assistant exists). Human output adds `cache: hit <x>%` and
+`context: avg <n> tok, max <n> tok` lines only when the values are non-null.
+Assistants without a token input are excluded, never counted as 0.
+
+## Context and compare (DB only)
+
+`ow context <session>` reads the intent DB only (no shell log) and reports
+how the prompt context grew request by request. Per-request prompt tokens
+are `input + cache.read + cache.write` (Q1); assistants without a token
+input are excluded from every request count and level, never counted as 0.
+The `--json` envelope (schema 1) is `{schema, sessionID, generatedAt, agent,
+models[], parentId, forkSessionId, reasoningNative{bytes,chars,parts},
+syntheticPrefixes[{hash,count,bytes}],
+totals{assistantRequests,promptTokens,outputTokens,reasoningTokens,
+cacheRead,cacheWrite,cost,cacheHitRate}, active{fromSeq,levelTokens,
+composition[]}, compactions[], crossings[], bands[], series?, notes[],
+warnings[]}`. `parentId`/`forkSessionId` are the session_v2 graph links
+(null when absent). `agent` is the last assistant message's agent only, not
+per-request attribution. `series` (one point per tokened request, with
+per-request `cost` and `cacheWrite`) is emitted only with the opt-in
+`--series` flag; no cache-write cost share is reported because the store
+carries no per-request cost breakdown by cache class.
+
+- `compactions[]`: one entry per compaction message with `seq`, `at`,
+  `reason`, `keepSeq` (the seq of `metadata.keepID`), `summaryBytes`, a
+  `before` snapshot (last tokened assistant before the compaction plus the
+  window active at that point) and an `after` snapshot (first tokened
+  assistant after it, over `[keepSeq, compactionSeq)` plus the summary),
+  and `deltaTokens` (after − before) plus `reductionPct` ((before−after)/before
+× 100 on prompt levels, null when before is not > 0 or after is unknown) and
+`effective` (reductionPct ≥ 50). Verified on a live 25-compaction
+  session: the post-compaction level is below the pre-compaction level in
+  25/25 cases.
+- `crossings[]`: for each level threshold (`--levels 50k,200k`, default
+  50k/100k/150k/200k/300k/400k) the first tokened assistant whose prompt
+  reaches it: `threshold`, `seq`, `requestsToReach` (1-based among tokened
+  requests), `levelTokens` and the composition of the window active there.
+  All null when the level is never reached.
+- `bands[]`: the threshold intervals; per band the request count, the mean
+  prompt tokens and the mean per-request cache hit rate (`null` when a band
+  holds no usable request).
+- `active`: the window after the last compaction (every message from its
+  `keepSeq`, or the whole session when there was no compaction) with the
+  last tokened request's level.
+
+Composition entries are `{category, bytes, chars, share}` (tool entries add a
+top-10 `byTool[]` breakdown with the same fields). Categories: `user`,
+`system`, `skill`, `synthetic`, `compaction`, `tool`, `reasoning`, `text`,
+`other`. The skill
+bucket is empty in v1 and the envelope's `notes` say so: the store has no
+`session_message` type `skill` (skill instructions ride inside
+system/synthetic messages). `bytes` are true UTF-8 byte lengths
+(`length(cast(x as blob))`) of the stored text fields; `chars` alongside is
+the sqlite `length()` character count of the same text (they differ outside
+ASCII): message text/summary, part `$.text` for text/reasoning, and for
+tools the byte/char lengths of `state.output` plus the summed
+`state.content` texts. Encoded reasoning is reported separately:
+`reasoningNative{bytes,chars,parts}` sums `$.native` blobs on reasoning
+parts whose `$.text` is empty and is excluded from composition totals and
+shares (the notes say so, and human output warns when it is non-zero), so
+the reasoning share understates encoded reasoning. `syntheticPrefixes[]`
+groups synthetic messages by sha256(first 80 chars)[:8] with count and
+total bytes (top 10): a template-repetition proxy only, never claimed to be
+skill identity, and synthetic message text is never emitted in any form —
+only the hash prefix leaves the process. Parts
+are pulled once per session joined to their message seq (the part table has
+no seq column); assistants with no stored parts fall back to their inline
+message content. A missing/empty `session_part` degrades to a `warnings`
+entry plus message-text-only composition (exit stays 0). A session with no
+messages in the DB exits 1 (`session not in db`); a DB that cannot be
+opened or queried exits 1 as `unreadable: <reason>` instead — the two are
+never conflated. Human output: two summary lines, the active
+composition as percentage bars, one line per compaction
+(`before → after (Δ …)` with reduction % and a `*` marker plus legend when
+a compaction's reduction is below 50%), the encoded-reasoning warning and
+synthetic-template lines when present, then crossing and band lines.
+
+`ow compare <sessionA> <sessionB>` (the only verb taking a second
+positional) builds both analyses plus `sessionMeta` per side and emits
+`{schema: 1, a{sessionID,meta,totals,active,compactions:int,crossings[],
+topToolOutput[]}, b{...}, delta{cost,promptTokens,cacheHitRate,
+avgContextTokens,assistantRequests,compactions}, levelDelta[]}`. Deltas are
+b − a; a null side makes the delta null (never a fabricated 0).
+`levelDelta[]` aligns the sides by threshold: requests-to-reach per side.
+`topToolOutput[]` is the top-10 tool byte totals (`tool`, `bytes`, `runs`)
+from the parts. Each side also carries `normalized` derived rates
+(`costPerRequest`, `promptTokensPerRequest`, `reasoningShare` =
+reasoning/promptTokens, `outputPerPrompt`, `cacheWritePerRequest` =
+cacheWrite tokens per request), and `delta.normalized` carries
+their b − a (null when a side is null). `sameTaskHint` is true when both
+sessions' first user message texts hash (sha256) identically, with a
+`notes[]` entry saying so; it is a hint, not proof of identical task.
+An unknown session exits 1 naming the side (`session a` / `session b`),
+an unreadable DB exits 1 naming the side and the reason; a missing
+second session is a usage error (2).
+
+## Size stats on shell records (legacy = null, never 0)
+
+Current observer records carry `outputBytes` — the UTF-8 byte length of
+the raw output TEXT on both shell and tool-call records (the same
+extraction: `result.output`, else `content[].text` joined), never the
+JSON wrapper bytes — plus `outputChars` (that text's character length),
+`tokensEst` (Math.round(outputBytes/4) — an estimate shown with `~`,
+never a measured token count; it is deliberately not calibrated against
+DB prompt deltas, because a tool output's tokens surface only inside the
+next prompt's unattributed input delta, so no honest per-tool join
+exists) and `inputBytes`. `truncated` has one definition: raw text bytes
+larger than the stored representation's bytes (excerpt for shell, the
+500-char-clipped `result` for tool-call), and it is omitted when no
+stored representation exists (excerpts disabled/excluded, or a tool-call
+result with no text at all, which also omits the other stats). Stats are
+measured before clipping and shell stats are written even when excerpts
+are disabled. Readers treat an absent field as `null` per record, never
+0; aggregates sum only sized records, so a group/digest with no sized
+records reports 0 with `sizedRuns: 0`, no size suffix and an empty
+`topOutput`. `repeats`/`retries` groups carry `outputBytes`,
+`outputChars`, `inputBytes`, `tokensEst`, `sizedRuns`, `truncatedRuns`;
+`show` grouped lines carry the `…Total` sums plus additive `logModels[]`
+(the model ids the log records themselves carried, kept apart from the
+DB-joined `models[]` which still wins the `model` field);
+the human suffix is ` · ~<tok> tok (<size>)` (repeats) / ` · ~<tok> tok`
+(show), printed only when `sizedRuns > 0`. `digest` metrics add
+`outputBytes`, `outputChars`, `inputBytes`, `tokensEst`, `sizedRecords`,
+`truncatedRecords` and root `topOutput[]` (outputBytes desc, cap 10),
+`byModel[]` (per log-carried model; empty when no record carries one) and
+`coverage{firstTimestamp,lastTimestamp,droppedRecords,sizedCoverage}`
+(droppedRecords is the ring's running truncated-marker total,
+sizedCoverage the fraction of rows carrying outputBytes); `DIGEST_SCHEMA`
+stays 1, so an old baseline simply lacks the new fields and its delta
+reads absent.
+
 `ow meta` reports cost honestly: a recorded cost of exactly 0 beside real
 token usage prints `cost: not reported (0 recorded; <in>k in, <out> out)`
 instead of `$0.0000`, and its `--json` meta object carries
 `costReported: false` (`true` otherwise). The `{meta, warning}` envelope is
-unchanged.
+unchanged; meta also carries additive `parentId`/`forkSessionId` from
+session_v2 (null when absent). When the DB cannot be opened at all, meta
+warns `meta unreadable: <reason>` — distinct from `session not in db`.
 
 ## Masking (single point)
 
@@ -250,16 +391,23 @@ with `ow repeats` for the same window. It reports only measured facts:
 `primaryWorkdir`.
 
 Human output: one block with the window, record/group totals, recorded time,
-failures/errors, retries, the sleep line, and the top list in the `repeats`
-line format. `--baseline <file>` reads a previous `digest --json` object and
+failures/errors, retries, the sleep line, the sized-output line (only when
+sized records exist), the per-agent and per-model blocks (only when
+agent/model-tagged records exist), and the top list in the `repeats` line
+format. The root `byAgent[]` (per agent: `records`, `failures`,
+`sizedRecords`, `outputBytes`, `outputChars`, `inputBytes`, `tokensEst`,
+`totalDurationMs`; records without an agent are excluded) and `byModel[]`
+(same shape per log-carried model; records without a model are excluded,
+so it is legitimately empty until the producer records models) join their
+baseline deltas the same way (`baseline field absent`, never 0). `--baseline <file>` reads a previous `digest --json` object and
 prints a delta block (records, groups, total time, failures, retries,
 transitions, sleep, and per-top-command count/duration matched by masked
 command text). A field the baseline does not carry prints
 `baseline field absent` — never a fabricated 0.
 
 `--json` emits `{ schema: 1, generatedAt, window, dir, metrics, top,
-baseline?: { path, delta } }` on stdout only (the `window:` notice stays on
-stderr). Exits: 0 ok, 1 unreadable log or baseline file, 2 usage (bad
+topOutput, byAgent, byModel, coverage, baseline?: { path, delta } }` on
+stdout only (the `window:` notice stays on stderr). Exits: 0 ok, 1 unreadable log or baseline file, 2 usage (bad
 `--since`, a session positional, `--db`, invalid baseline JSON). A `--since`
 window older than the retained store prints the ring-cap notice, and a log
 where every session row is an unknown shape fails loudly instead of reporting

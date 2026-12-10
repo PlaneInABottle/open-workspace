@@ -369,8 +369,10 @@ describe("dispatch and flags", () => {
     const group = (payload["groups"] as Record<string, unknown>[])[0]
     expect(Object.keys(group)).toEqual([
       "command", "workdirs", "primaryWorkdir", "count", "durationMs", "untimed",
+      "outputBytes", "outputChars", "inputBytes", "tokensEst", "sizedRuns", "truncatedRuns",
       "failures", "errors", "firstSeen", "lastSeen", "sessionCount",
     ])
+
     expect(err).toContain("window: --since 1d (cutoff")
     expect(out).not.toContain("window:")
 
@@ -380,8 +382,10 @@ describe("dispatch and flags", () => {
     expect(retryPayload["dir"]).toBe("/w")
     expect(Object.keys((retryPayload["groups"] as Record<string, unknown>[])[0])).toEqual([
       "command", "workdirs", "primaryWorkdir", "count", "durationMs", "untimed",
+      "outputBytes", "outputChars", "inputBytes", "tokensEst", "sizedRuns", "truncatedRuns",
       "failures", "successes", "transitions", "firstFailureAt", "firstSuccessAfterAt",
     ])
+
   })
 
   test("guards: session positional, --db, bad -n, unknown flags, bad --since (exit 2)", async () => {

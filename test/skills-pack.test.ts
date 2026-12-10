@@ -65,7 +65,7 @@ test('generated packs are namespaced, laid out per client and secret-free', asyn
   // Reproducibility: a fresh generation into an empty dir matches the
   // checked-in output byte-for-byte, and a second run is identical.
   const fresh = join(tmp, 'plugins');
-  const first = await runGenerator({ OPENWORKSPACE_PLUGINS_DIR: fresh });
+  const first = await runGenerator({ OPENWORKSPACE_PLUGINS_DIR: fresh }, ['--allow-dirty']);
   assert.equal(first.code, 0, first.output);
   for (const skill of await skillNames()) {
     for (const client of clients) {
@@ -78,7 +78,7 @@ test('generated packs are namespaced, laid out per client and secret-free', asyn
     }
   }
   const rerun = join(tmp, 'plugins-rerun');
-  const second = await runGenerator({ OPENWORKSPACE_PLUGINS_DIR: rerun });
+  const second = await runGenerator({ OPENWORKSPACE_PLUGINS_DIR: rerun }, ['--allow-dirty']);
   assert.equal(second.code, 0, second.output);
   for (const skill of await skillNames()) {
     for (const client of clients) {

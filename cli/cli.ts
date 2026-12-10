@@ -51,8 +51,10 @@ import {
   toDigestJson,
 } from "./digest"
 import { buildTree, formatTree, loadTreeRecords, treeIds } from "./tree"
+import { analyzeSessionDetailed, formatContext, parseLevels, toContextJson } from "./context"
+import { buildCompare, formatCompare } from "./compare"
 
-export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "digest", "version"] as const
+export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "digest", "context", "compare", "version"] as const
 export type Command = (typeof COMMANDS)[number]
 
 /** The `--since` readers (single source for help + the fail-loud cross-verb
@@ -60,12 +62,13 @@ export type Command = (typeof COMMANDS)[number]
 export const SINCE_READERS = ["sessions", "show", "reads", "last", "repeats", "retries", "digest"] as const
 const ALIASES: Record<string, Command> = { list: "sessions" }
 
-const VALUE_FLAGS = new Set(["--db", "--log", "--since", "--dir", "--kind", "--tool", "--show", "--bytes", "--baseline", "-n"])
-const BOOL_FLAGS = new Set(["--failed", "--json", "--full", "--tree", "--flat", "--show-fails", "--help", "-h", "--version"])
+const VALUE_FLAGS = new Set(["--db", "--log", "--since", "--dir", "--kind", "--tool", "--show", "--bytes", "--baseline", "-n", "--levels"])
+const BOOL_FLAGS = new Set(["--failed", "--json", "--full", "--tree", "--flat", "--show-fails", "--help", "-h", "--version", "--series"])
 
 export type ParsedArgs = {
   command: Command | null
   sessionID: string | undefined
+  second: string | undefined
   /** Every value flag holds a single string. */
   flags: Record<string, string | boolean | string[]>
   error: string | null
@@ -91,11 +94,15 @@ export const helpText = (): string =>
     "  repeats [--since] [--dir] [-n K]   repeated commands: groups by exact command text, ordered by recorded time",
     "  retries [--since] [--dir] [-n K]   command groups that failed and later succeeded (fail→success)",
     "  digest [--since] [--dir] [--baseline <file>]   measured window totals: time, failures, retries, sleep share, top sinks",
+    "  context [session] [--levels 50k,200k] [--series] [--json]",
+    "                                context growth by request: compaction before/after, level crossings, cache bands (DB only)",
+    "  compare <sessionA> <sessionB> [--levels 50k,200k] [--json]",
+    "                                two-session delta (b - a), aligned by level crossings (DB only)",
     "  version [--json]  installed build identity: version + sidecar sha/time (read-only)",
     "",
     "general: --db <path> --log <path> --json --help --version",
     `  --since  window: ${SINCE_TOKENS} (${SINCE_READERS.join("/")})`,
-    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/repeats/retries/digest/version",
+    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/version",
     "exit: 0 ok, 1 structural error, 2 usage error",
     "",
     "example: ow show <session> --tree --since 1d",
@@ -167,6 +174,18 @@ export const VERB_HELP: Record<string, string[]> = {
     "exits: 0 ok, 1 unreadable log or baseline file, 2 usage (bad --since, invalid baseline JSON)",
     "example: ow digest --since 7d --baseline <state>/digest/previous.json",
   ],
+  context: [
+    "per-request context growth from the DB only: prompt-token level per assistant request, compaction before/after windows, level crossings and cache-hit bands",
+    "flags: --db <path>, --levels 50k,200k (default 50k,100k,150k,200k,300k,400k), --series (per-request series, opt-in), --json",
+    "exits: 0 ok, 1 no such session in db, 2 usage",
+    "example: ow context <session> --levels 50k,200k --json",
+  ],
+  compare: [
+    "two sessions from the DB only: totals/cost/cache delta (b - a) aligned by level crossings (requests to reach each level) plus top tool output per side",
+    "flags: --db <path>, --levels 50k,200k, --json",
+    "exits: 0 ok, 1 unknown session (names the side), 2 usage",
+    "example: ow compare <sessionA> <sessionB>",
+  ],
   version: [
     "flags: --json",
     "prints the sidecar identity of the running binary (version + sha8/time/dirty); no sidecar -> rebuild hint",
@@ -232,8 +251,9 @@ export const parseArgs = (argv: string[]): ParsedArgs => {
   const flags: Record<string, string | boolean | string[]> = {}
   let command: Command | null = null
   let sessionID: string | undefined
+  let second: string | undefined
   const extra: string[] = []
-  const fail = (error: string): ParsedArgs => ({ command, sessionID, flags, error: maskText(error), extra })
+  const fail = (error: string): ParsedArgs => ({ command, sessionID, second, flags, error: maskText(error), extra })
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === "--help" || arg === "-h") {
@@ -266,11 +286,15 @@ export const parseArgs = (argv: string[]): ParsedArgs => {
       sessionID = arg
       continue
     }
-    // No command takes a second positional: any extra is a usage error
-    // (same pre-existing text), never a silent no-op.
+    // Only compare takes a second positional; every other extra is a
+    // usage error, never a silent no-op.
+    if (command === "compare" && second === undefined) {
+      second = arg
+      continue
+    }
     return fail(`unexpected argument: ${arg}`)
   }
-  if (flags["--help"]) return { command, sessionID, flags, error: null, extra }
+  if (flags["--help"]) return { command, sessionID, second, flags, error: null, extra }
   if (!command) return fail(`command expected: ${COMMANDS.join("|")} (--help)`)
   const since = typeof flags["--since"] === "string" ? parseSince(flags["--since"]) : undefined
   if (typeof flags["--since"] === "string" && since === null) return fail(`invalid --since: ${flags["--since"]} (${SINCE_TOKENS})`)
@@ -279,7 +303,7 @@ export const parseArgs = (argv: string[]): ParsedArgs => {
   if (typeof flags["--show"] === "string" && (!/^\d+$/.test(String(flags["--show"])) || Number(flags["--show"]) < 1 || !Number.isFinite(Number(flags["--show"])))) {
     return fail(`invalid --show: ${flags["--show"]} (line number expected)`)
   }
-  return { command, sessionID, flags, error: null, extra }
+  return { command, sessionID, second, flags, error: null, extra }
 }
 
 // --json envelopes: stable English keys; human views keep plain English labels.
@@ -335,6 +359,7 @@ export const run = async (argv: string[]): Promise<number> => {
     return 2
   }
   const { command, sessionID: positional, flags } = parsed
+  // second positional is consumed by compare dispatch below
   // No command takes a second positional: any extra is a usage error
   // (exit 2), never a silent no-op.
   // `--since` outside the readers refuses (exit 2), never a silent
@@ -581,7 +606,7 @@ export const run = async (argv: string[]): Promise<number> => {
       return 1
     }
     if (parsed.invalid > 0) warn(`warn: ${unrenderableWarning(parsed.invalid)}`)
-    const digest = digestOf(parsed.rows)
+    const digest = digestOf(parsed.rows, undefined, { droppedRecords: parsed.droppedRecords })
     const baseline = baselineRecord === null || baselinePath === undefined
       ? null
       : { path: baselineLabel(baselinePath), delta: digestDelta(digest, baselineRecord) }
@@ -590,6 +615,84 @@ export const run = async (argv: string[]): Promise<number> => {
     } else {
       console.log(formatDigest(digest, window, logPath, baseline))
     }
+    return 0
+  }
+
+  // context: DB only (no shell log): per-request growth, compaction
+  // windows, level crossings and cache bands for one session.
+  if (command === "context") {
+    for (const key of Object.keys(flags)) {
+      if (!["--json", "--db", "--levels", "--series"].includes(key)) {
+        console.error(`ow: ${maskText(key)} cannot be used with context`)
+        return 2
+      }
+    }
+    if (parsed.second !== undefined) {
+      console.error(`ow: unexpected argument: ${maskText(parsed.second)} (usage: ow context <session> [--levels 50k,200k] [--series] [--json])`)
+      return 2
+    }
+    if (positional === undefined || positional.length === 0) {
+      console.error("ow: context needs a <session> (usage: ow context <session> [--levels 50k,200k] [--series] [--json])")
+      return 2
+    }
+    const levelsRaw = flag(flags, "--levels")
+    const levels = parseLevels(levelsRaw)
+    if (levelsRaw !== undefined && levels === null) {
+      console.error(`ow: invalid --levels: ${maskText(levelsRaw)} (expected e.g. 50k,200k)`)
+      return 2
+    }
+    const result = analyzeSessionDetailed({ dbPath, sessionID: positional, levels: levels ?? undefined, series: flags["--series"] === true })
+    if (result.ok === false) {
+      if (result.kind === "unreadable") console.error(`ow: unreadable: ${maskText(result.reason ?? "unknown error")} (store: ${maskText(dbPath)})`)
+      else console.error(`ow: session not in db: ${maskText(positional)} (store: ${maskText(dbPath)})`)
+      return 1
+    }
+    const analysis = result.analysis
+    for (const w of analysis.warnings) warn(`warn: ${w}`)
+    if (json) console.log(JSON.stringify(toContextJson(analysis, new Date().toISOString())))
+    else console.log(formatContext(analysis))
+    return 0
+  }
+
+  // compare: DB only, two sessions (the one verb taking a second
+  // positional). Alignment is by level crossing.
+  if (command === "compare") {
+    for (const key of Object.keys(flags)) {
+      if (!["--json", "--db", "--levels"].includes(key)) {
+        console.error(`ow: ${maskText(key)} cannot be used with compare`)
+        return 2
+      }
+    }
+    if (positional === undefined || parsed.second === undefined) {
+      console.error("ow: compare needs two sessions (usage: ow compare <sessionA> <sessionB> [--levels 50k,200k] [--json])")
+      return 2
+    }
+    const levelsRaw = flag(flags, "--levels")
+    const levels = parseLevels(levelsRaw)
+    if (levelsRaw !== undefined && levels === null) {
+      console.error(`ow: invalid --levels: ${maskText(levelsRaw)} (expected e.g. 50k,200k)`)
+      return 2
+    }
+    const aResult = analyzeSessionDetailed({ dbPath, sessionID: positional, levels: levels ?? undefined })
+    if (aResult.ok === false) {
+      if (aResult.kind === "unreadable") console.error(`ow: compare: session a unreadable: ${maskText(aResult.reason ?? "unknown error")} (store: ${maskText(dbPath)})`)
+      else console.error(`ow: compare: session a not in db: ${maskText(positional)} (store: ${maskText(dbPath)})`)
+      return 1
+    }
+    const aAnalysis = aResult.analysis
+    const bId = parsed.second
+    const bResult = analyzeSessionDetailed({ dbPath, sessionID: bId, levels: levels ?? undefined })
+    if (bResult.ok === false) {
+      if (bResult.kind === "unreadable") console.error(`ow: compare: session b unreadable: ${maskText(bResult.reason ?? "unknown error")} (store: ${maskText(dbPath)})`)
+      else console.error(`ow: compare: session b not in db: ${maskText(bId)} (store: ${maskText(dbPath)})`)
+      return 1
+    }
+    const bAnalysis = bResult.analysis
+    for (const w of [...aAnalysis.warnings, ...bAnalysis.warnings]) warn(`warn: ${w}`)
+    const aMeta = (await sessionMeta({ dbPath, sessionID: positional })).meta
+    const bMeta = (await sessionMeta({ dbPath, sessionID: bId })).meta
+    const payload = buildCompare(aAnalysis, bAnalysis, aMeta, bMeta)
+    console.log(json ? JSON.stringify(payload) : formatCompare(payload))
     return 0
   }
 
