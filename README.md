@@ -2,7 +2,7 @@
 
 Keep your own coding agent. OpenWorkspace shows what it actually did — locally, without replacing your harness.
 
-- **`ow` CLI** — read-only session observer (`sessions`, `show`, `meta`, `reads`, `last`, `repeats`, `retries`, `digest`, `doctor`, `version`).
+- **`ow` CLI** — read-only session observer (`sessions`, `show`, `meta`, `reads`, `last`, `repeats`, `retries`, `digest`, `skills`, `doctor`, `version`).
 
 **Source preview — no packaged release yet.** `ow` is bun-only and built manually. This is not a Node-free installer.
 

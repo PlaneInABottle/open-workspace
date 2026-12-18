@@ -336,6 +336,30 @@ describe("ow skills", () => {
     expect(human.err).toContain("warn: skipped 1")
   })
 
+  test("JS Date out-of-range time_created rows are skipped with the same warning", async () => {
+    const { db, dbPath } = await newDb("ow-skills-range-", [V2_FULL, PART])
+    const now = Date.now()
+    insertSession(db, { id: "ses_range", directory: "/w" })
+    insertPart(db, "ses_range", 0, now - H, skillData("resai-testing"))
+    insertPart(db, "ses_range", 1, 9000000000000000, skillData("future-skill"))
+    insertPart(db, "ses_range", 2, -9000000000000000, skillData("past-skill"))
+    db.close()
+    const jsonRes = await captureRun(["skills", "--db", dbPath, "--json"])
+    expect(jsonRes.code).toBe(0)
+    const payload = JSON.parse(jsonRes.out) as Record<string, any>
+    expect(payload.totals).toEqual({ calls: 1, skills: 1, sessions: 1, errors: 0 })
+    expect(payload.skills.map((s: any) => s.id)).toEqual(["resai-testing"])
+    expect(payload.sessions[0].skills.map((s: any) => s.id)).toEqual(["resai-testing"])
+    expect(payload.warnings).toHaveLength(1)
+    expect(payload.warnings[0]).toContain("skipped 2 skill call row(s) with non-finite time_created")
+    expect(jsonRes.err).toContain("warn: skipped 2 skill call row(s) with non-finite time_created")
+    const human = await captureRun(["skills", "--db", dbPath])
+    expect(human.code).toBe(0)
+    expect(human.out).toContain("skills: 1 calls")
+    expect(human.out).not.toContain("future-skill")
+    expect(human.out).not.toContain("past-skill")
+  })
+
   test("missing or unreadable session_v2 degrades without positional; refuses with positional", async () => {
     const { db, dbPath } = await newDb("ow-skills-nov2-", [PART])
     insertSessionRowless(db, "ses_nov2")

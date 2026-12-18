@@ -729,10 +729,6 @@ export const run = async (argv: string[]): Promise<number> => {
         return 2
       }
     }
-    if (parsed.second !== undefined) {
-      console.error(`ow: unexpected argument: ${maskText(parsed.second)} (usage: ow skills [session] [--since <window>] [--dir <path>] [--json])`)
-      return 2
-    }
     const sinceRaw = flag(flags, "--since")
     const sinceMs = parseSince(sinceRaw)
     const now = Date.now()

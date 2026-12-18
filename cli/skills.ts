@@ -78,6 +78,12 @@ type SessionMetaRow = {
 }
 
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 160)
+/** Largest integral millisecond value a JS Date can represent (±8.64e15 ms). */
+const MAX_DATE_MS = 8_640_000_000_000_000
+const asTimeMs = (value: unknown): number | null => {
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > MAX_DATE_MS) return null
+  return Number.isFinite(new Date(value).getTime()) ? value : null
+}
 const isoAt = (ms: number): string => new Date(ms).toISOString()
 const nonEmptyString = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null)
 
@@ -159,7 +165,7 @@ export const skillsOf = (options: {
     const sessionsMap = new Map<string, SessionAcc>()
     for (const row of partRows) {
       if (typeof row.sessionID !== "string" || row.sessionID.length === 0) continue
-      const t = typeof row.partTime === "number" && Number.isFinite(row.partTime) ? row.partTime : null
+      const t = asTimeMs(row.partTime)
       if (t === null) { skipped += 1; continue }
       const skillId = nonEmptyString(row.skillId)
       const skillKey = skillId === null ? null : maskText(skillId)

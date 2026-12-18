@@ -101,7 +101,7 @@ describe("--since readers guard + window envelope", () => {
         io.restore()
       }
       expect(`${argv.join(" ")} → ${code}`).toBe(`${argv.join(" ")} → 2`)
-      expect(io.err.join("\n")).toContain("ow: --since can only be used with sessions, show, reads, last, repeats, retries, digest, stats")
+      expect(io.err.join("\n")).toContain(`ow: --since can only be used with ${SINCE_READERS.join(", ")}`)
     }
   })
 

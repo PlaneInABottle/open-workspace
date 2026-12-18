@@ -1,6 +1,6 @@
 ---
 name: ow
-description: "Observe past shell-command history with the ow CLI (sessions/show/meta/reads/last/repeats/retries/digest/context/compare/stats/doctor): what ran, failed, repeats, cost, context growth. Read-only."
+description: "Observe shell history and skill loads with the ow CLI (sessions/show/meta/reads/last/repeats/retries/digest/context/compare/stats/skills/doctor): what ran, failed, repeats, cost, context. Read-only."
 ---
 
 # ow — shell-history observer

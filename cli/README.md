@@ -2,9 +2,9 @@
 
 `ow` is the shell-observer command line: session analysis
 (`sessions/show/meta/reads/last/doctor`), shell-log aggregates
-(`repeats/retries/digest`), DB-only context growth, two-session
-comparison and day/model/agent aggregates (`context`/`compare`/`stats`)
-plus build identity (`version`).
+(`repeats/retries/digest`), DB-only context growth, skill-load rollups,
+two-session comparison and day/model/agent aggregates
+(`context`/`compare`/`stats`/`skills`) plus build identity (`version`).
 
 Schema policy: if an existing field's meaning changes, the owning schema
 (`DIGEST_SCHEMA`, context/stats envelopes) is bumped; additive fields
@@ -471,13 +471,16 @@ subagent/child sessions — and nothing is rolled up twice; every emitted
 session row carries `parentId` (the immediate `session_v2.parent_id`, null
 when absent) and `rootId` (one `SELECT id, parent_id FROM session_v2` map
 walked up to 32 ancestor steps; a root is its own `rootId`, and a missing
-row, dangling parent, cycle or depth > 32 yields null). Callers group rows by
+row, dangling parent, cycle or depth > 32 yields null; an absent
+`parent_id` column or failed graph query also yields null without a
+warning). Callers group rows by
 `rootId`. A positional `<session>` scopes to that exact session id only
 (no child expansion). `state.status='error'` calls still count in `calls`
 and also count in `errors`; a missing or empty skill id groups under the
 null bucket (human `<unknown>`, JSON `id: null`). Timestamps are ISO-8601
-UTC from `session_part.time_created`; rows with a non-finite time are
-skipped and reported in `warnings`. Sorting is total: `skills[]` by `calls`
+UTC from `session_part.time_created`; rows with a non-finite time or a
+time outside the JS Date range (±8.64e15 ms) are skipped and reported in
+`warnings`. Sorting is total: `skills[]` by `calls`
 desc then `id` asc (null last); `sessions[]` by `lastAt` desc then
 `sessionID` asc; inner `session.skills[]` by `calls` desc then `id` asc
 (null last).
@@ -493,7 +496,9 @@ part query in batched `session_v2` lookups (100 ids per query) over columns
 picked with `PRAGMA table_info`, so absent columns degrade to null. A
 missing/unreadable `session_v2` without a positional session emits null
 metadata plus the warning `session_v2 unavailable; metadata omitted:
-<masked reason>` and exits 0. With a positional session, `session_v2` must
+<masked reason>` and exits 0 when skill rows matched; with zero skill rows
+and no positional session the reader returns early with `warnings: []`
+before metadata reads. With a positional session, `session_v2` must
 be queryable (fail-closed exit 1 `skills unreadable` when it is not) and
 the session must exist: an unknown session exits 1 with stderr
 `ow: skills: session not in db: <masked id> (store: <masked db>)`; a known
@@ -549,8 +554,9 @@ warnings, skill ids, titles, directories and agents all pass through
 stay raw. A skill id masks to the same text as another (for example two
 provider-prefixed ids both becoming `***`), so masked-equal ids merge into
 one group. Allowed flags are `--since`, `--dir`, `--db`, `--json`; other
-flags (`--log`, `-n`, `--baseline`) and a second positional exit 2
-(`ow: <flag> cannot be used with skills`).
+flags (`--log`, `-n`, `--baseline`) exit 2 (`ow: <flag> cannot be used
+with skills`); a second positional exits 2 via the standard parse error
+`ow: unexpected argument: <arg>` plus the global help text.
 
 Measured scan cost (live 3,693,068,288-byte store, 2026-12-18, including process
 startup): all-session `ow skills --json` returned 1111 calls across 64
