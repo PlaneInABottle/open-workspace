@@ -54,13 +54,14 @@ import { buildTree, formatTree, loadTreeRecords, treeIds } from "./tree"
 import { analyzeSessionDetailed, formatContext, parseLevels, toContextJson } from "./context"
 import { buildCompare, formatCompare } from "./compare"
 import { formatStats, parseStatsBaseline, readStatsBaselineFile, statsBaselineDelta, statsOf, toStatsJson } from "./stats"
+import { formatSkills, skillsOf, toSkillsJson } from "./skills"
 
-export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "digest", "context", "compare", "stats", "version"] as const
+export const COMMANDS = ["doctor", "sessions", "show", "meta", "reads", "last", "repeats", "retries", "digest", "context", "compare", "stats", "skills", "version"] as const
 export type Command = (typeof COMMANDS)[number]
 
 /** The `--since` readers (single source for help + the fail-loud cross-verb
  * guard below; the help-coverage test derives from this). */
-export const SINCE_READERS = ["sessions", "show", "reads", "last", "repeats", "retries", "digest", "stats"] as const
+export const SINCE_READERS = ["sessions", "show", "reads", "last", "repeats", "retries", "digest", "stats", "skills"] as const
 const ALIASES: Record<string, Command> = { list: "sessions" }
 
 const VALUE_FLAGS = new Set(["--db", "--log", "--since", "--dir", "--kind", "--tool", "--show", "--bytes", "--baseline", "-n", "--levels"])
@@ -100,11 +101,12 @@ export const helpText = (): string =>
     "  compare <sessionA> <sessionB> [--levels 50k,200k] [--json]",
     "                                two-session delta (b - a), aligned by level crossings (DB only)",
     "  stats [--since 1d] [--json]         DB-only day/model/agent totals: requests, prompt/cache tokens, hit rate, cost, output (no session argument)",
+    "  skills [session] [--since] [--dir] [--json]   DB-only skill tool-call loads: per-skill and per-session rollups, errors, root grouping",
     "  version [--json]  installed build identity: version + sidecar sha/time (read-only)",
     "",
     "general: --db <path> --log <path> --json --help --version",
     `  --since  window: ${SINCE_TOKENS} (${SINCE_READERS.join("/")})`,
-    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/stats/version",
+    "  --json  machine output (English keys): doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/stats/skills/version",
     "exit: 0 ok, 1 structural error, 2 usage error",
     "",
     "example: ow show <session> --tree --since 1d",
@@ -195,6 +197,14 @@ export const VERB_HELP: Record<string, string[]> = {
     "--baseline compares the same schema; a field it lacks reads 'absent', never 0; schema mismatch exits 2",
     "exits: 0 ok, 1 unreadable store or baseline file, 2 usage",
     "example: ow stats --since 7d --json",
+  ],
+  skills: [
+    "DB only: skill tool-call loads (session_part tool parts named skill, same identity predicate as context skillLoads) with per-skill and per-session rollups",
+    "calls counts every skill tool part including state.status='error' (also counted in errors); missing/empty skill id groups under <unknown> (JSON id null)",
+    "sessions include root and child (subagent) sessions without roll-up double counting; rows carry parentId and rootId (bounded 32-step session_v2 ancestor walk) so callers roll up by rootId; a positional <session> scopes to that exact session only",
+    "flags: --since 30m|3h|1d|1w (session_part.time_created window), --dir <path> (session_v2.directory prefix filter; missing directory excluded), --db <path>, --json",
+    "exits: 0 ok, 1 unreadable store or session_part / unknown <session>, 2 usage",
+    "example: ow skills --since 7d --json",
   ],
   version: [
     "flags: --json",
@@ -707,6 +717,37 @@ export const run = async (argv: string[]): Promise<number> => {
     const baseline = baselineRecord === null || baselinePath === undefined ? null : { path: baselineLabel(baselinePath), delta: statsBaselineDelta(result, baselineRecord) }
     if (json) console.log(JSON.stringify(toStatsJson(result, window, baseline)))
     else console.log(formatStats(result, window, baseline))
+    return 0
+  }
+
+  // skills: DB only (no shell log), read-only skill tool-call loads across
+  // sessions (root + child) with per-skill and per-session rollups.
+  if (command === "skills") {
+    for (const key of Object.keys(flags)) {
+      if (!["--since", "--dir", "--db", "--json"].includes(key)) {
+        console.error(`ow: ${maskText(key)} cannot be used with skills`)
+        return 2
+      }
+    }
+    if (parsed.second !== undefined) {
+      console.error(`ow: unexpected argument: ${maskText(parsed.second)} (usage: ow skills [session] [--since <window>] [--dir <path>] [--json])`)
+      return 2
+    }
+    const sinceRaw = flag(flags, "--since")
+    const sinceMs = parseSince(sinceRaw)
+    const now = Date.now()
+    const window = sinceWindow(sinceRaw, sinceMs, now)
+    if (window !== null) warn(windowNotice({ since: maskText(window.since), cutoff: window.cutoff }))
+    const dir = flag(flags, "--dir")
+    const result = skillsOf({ dbPath, sessionID: positional, sinceMs, now, dir })
+    if (result.ok === false) {
+      if (result.kind === "unreadable") console.error(`ow: skills unreadable: ${maskText(result.reason ?? "unknown error")} (store: ${maskText(dbPath)})`)
+      else console.error(`ow: skills: session not in db: ${maskText(positional ?? "")} (store: ${maskText(dbPath)})`)
+      return 1
+    }
+    for (const w of result.warnings) warn(`warn: ${maskText(w)}`)
+    if (json) console.log(JSON.stringify(toSkillsJson(result, window, dir ?? null, positional ?? null)))
+    else console.log(formatSkills(result, { dbPath, window, dir: dir ?? null }))
     return 0
   }
 

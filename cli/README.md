@@ -124,6 +124,10 @@ The sidecar record carries `messageID` (null for old rows), which keys into Open
 ./ow stats [--since 7d] [--json]
 # weekly loop: compare against last week's stats JSON (absent stays absent)
 ./ow stats --since 7d --baseline <state>/stats/2026-11-26.json
+# skill tool-call loads per skill and per session (DB only; rows carry parentId/rootId)
+./ow skills [--since 7d] [--dir /path] [--json]
+# exact-session scope (no child expansion)
+./ow skills <sessionID> [--json]
 ./ow reads <sessionID> [--since 1d]
 # machine output (stable English keys) for show/meta/sessions/reads
 ./ow show <sessionID> --json
@@ -449,6 +453,111 @@ absent (per-day medians cannot be pooled honestly); a baseline whose
 `schema` is present and not 1 exits 2. Snapshot weekly like digest:
 `ow stats --json --since 7d > <state>/stats/<date>.json`, then
 `ow stats --since 7d --baseline <state>/stats/<last-week>.json`.
+
+## Skills (DB only)
+
+`ow skills [session] [--since <window>] [--dir <path>] [--db <path>] [--json]`
+reads the intent DB only (never the shell log) and rolls up OpenCode skill
+tool-call loads. Source: `session_part` rows whose tool part is
+`COALESCE(json_extract(data,'$.type'), type) = 'tool'` and
+`json_extract(data,'$.name') = 'skill'` (the same identity predicate as
+`context.skillLoads`); the skill id is `json_extract(data,'$.state.input.id')`.
+The query selects only `session_id`, `time_created`, the skill id and
+`state.status` — never `state.output` or `state.content` text — and opens
+`opencode.db` read-only. No file or log is written.
+
+Semantics: all sessions are included by default — root sessions and
+subagent/child sessions — and nothing is rolled up twice; every emitted
+session row carries `parentId` (the immediate `session_v2.parent_id`, null
+when absent) and `rootId` (one `SELECT id, parent_id FROM session_v2` map
+walked up to 32 ancestor steps; a root is its own `rootId`, and a missing
+row, dangling parent, cycle or depth > 32 yields null). Callers group rows by
+`rootId`. A positional `<session>` scopes to that exact session id only
+(no child expansion). `state.status='error'` calls still count in `calls`
+and also count in `errors`; a missing or empty skill id groups under the
+null bucket (human `<unknown>`, JSON `id: null`). Timestamps are ISO-8601
+UTC from `session_part.time_created`; rows with a non-finite time are
+skipped and reported in `warnings`. Sorting is total: `skills[]` by `calls`
+desc then `id` asc (null last); `sessions[]` by `lastAt` desc then
+`sessionID` asc; inner `session.skills[]` by `calls` desc then `id` asc
+(null last).
+
+Filters and metadata: `--since 30m|3h|1d|1w` filters
+`session_part.time_created >= now - parseSince` (inclusive boundary; the
+same SINCE_READERS guard/help contract as other readers,
+window notice on stderr). `--dir <path>` keeps only sessions whose raw
+`session_v2.directory` starts with `<path>`; a missing directory is
+excluded. `--db <path>` defaults to the OpenCode store. Session metadata
+(`title`, `directory`, `agent`, `parent_id`) is read after the required
+part query in batched `session_v2` lookups (100 ids per query) over columns
+picked with `PRAGMA table_info`, so absent columns degrade to null. A
+missing/unreadable `session_v2` without a positional session emits null
+metadata plus the warning `session_v2 unavailable; metadata omitted:
+<masked reason>` and exits 0. With a positional session, `session_v2` must
+be queryable (fail-closed exit 1 `skills unreadable` when it is not) and
+the session must exist: an unknown session exits 1 with stderr
+`ow: skills: session not in db: <masked id> (store: <masked db>)`; a known
+session with zero calls exits 0 with the empty output below. A missing or
+unreadable DB, or a `session_part`/query failure, exits 1 with no stdout
+and stderr `ow: skills unreadable: <masked reason> (store: <masked db>)`.
+
+Human output:
+
+```text
+skills: <calls> calls · <skills> skills · <sessions> sessions · <errors> errors · window: <--since <raw> (cutoff <ISO>) | all>
+  227x  resai-testing  68 sessions  last <ISO>
+  12x  <unknown>  3 sessions  last <ISO>  2 errors
+sessions:
+  <sessionID>  332 calls  <title|->  <agent|->  <directory|->  child of <parentId>
+```
+The `  N errors` suffix appears only when a skill's errors > 0; the
+`sessions:` block is omitted when empty; `  child of <parentId>` appears
+only when `parentId` is non-null. The empty output is exactly
+`no skill calls (store: <masked db>; window: --since <raw> | all)`, with
+`; dir: <masked dir>` before the closing parenthesis when `--dir` was
+given (exit 0). A `--since` window announces itself on stderr only
+(`window: --since <raw> (cutoff <ISO>)`); warnings go to stderr in both
+modes so `--json` stdout stays parse-clean.
+
+`--json` emits the additive schema-1 envelope on stdout:
+
+```json
+{
+  "schema": 1,
+  "window": { "since": "<masked raw>", "cutoff": "<ISO>" },
+  "dir": "<masked dir> | null",
+  "session": "<masked session> | null",
+  "totals": { "calls": 0, "skills": 0, "sessions": 0, "errors": 0 },
+  "skills": [{ "id": "resai-testing", "calls": 227, "sessions": 68, "errors": 0, "firstAt": "<ISO>", "lastAt": "<ISO>" }],
+  "sessions": [{
+    "sessionID": "<raw>", "title": "<masked> | null", "directory": "<masked> | null",
+    "agent": "<masked> | null", "parentId": "<raw parent id> | null", "rootId": "<raw root id> | null",
+    "firstAt": "<ISO>", "lastAt": "<ISO>", "calls": 332, "errors": 0,
+    "skills": [{ "id": "resai-testing", "calls": 332, "errors": 0, "firstAt": "<ISO>", "lastAt": "<ISO>" }]
+  }],
+  "warnings": []
+}
+```
+`window` is null without `--since`; `dir` and `session` are null when not
+given. `totals.skills` is the distinct non-null id count plus one when the
+null bucket is present, `totals.sessions` is the emitted session-row count,
+and `totals.calls` is their call sum. Empty results keep the same envelope
+with zero totals and empty `skills`/`sessions` arrays. Echoed filters
+(`window.since`, `dir`, `session`), the store path in errors/empty lines,
+warnings, skill ids, titles, directories and agents all pass through
+`maskText` before grouping/output; session ids, `parentId` and `rootId`
+stay raw. A skill id masks to the same text as another (for example two
+provider-prefixed ids both becoming `***`), so masked-equal ids merge into
+one group. Allowed flags are `--since`, `--dir`, `--db`, `--json`; other
+flags (`--log`, `-n`, `--baseline`) and a second positional exit 2
+(`ow: <flag> cannot be used with skills`).
+
+Measured scan cost (live 3,693,068,288-byte store, 2026-12-18, including process
+startup): all-session `ow skills --json` returned 1111 calls across 64
+skills and 155 sessions (5 errors, 0 warnings) in 0.54 s wall;
+`ow skills --since 7d --json` returned 121 calls across 37 skills and 24
+sessions (1 error, 0 warnings) in 1.19 s wall. Both runs left
+`opencode.db` and `shell-events.jsonl` mtime/size byte-identical.
 
 ## Size stats on shell records (legacy = null, never 0)
 

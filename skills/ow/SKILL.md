@@ -5,9 +5,8 @@ description: "Observe past shell-command history with the ow CLI (sessions/show/
 
 # ow — shell-history observer
 
-`ow` reads back past shell commands from OpenCode's session store: what ran,
-what failed, and what it cost. It is read-only and runs as `ow` from anywhere.
-It observes opencode sessions only; a harness it does not observe has no rows,
+`ow` reads past OpenCode shell history: what ran, failed and cost. It is
+read-only and runs as `ow` from anywhere; unobserved sessions have no rows,
 which says nothing about what happened there.
 
 ## Use
@@ -23,6 +22,7 @@ ow digest --since 7d       # measured window summary + top time sinks
 ow context <session>       # context growth per request: compaction windows, level crossings, cache bands
 ow compare <A> <B>         # two-session delta (b - a) aligned by level crossings
 ow stats --since 7d        # DB-only day/model/agent totals (requests, tokens, cache, cost)
+ow skills [--since 7d]     # skill tool-call loads per skill/session (DB only; parentId/rootId)
 ```
 
 No ID known: last sidecar line, or bare for latest. Exits: 0 ok, 1 failure, 2 usage
@@ -47,12 +47,9 @@ ow --version | ow version [--json]   # installed build identity (sha8/time/dirty
 ow <command> --help | ow help <cmd>  # verb-scoped usage/flags/exits
 ```
 
-`ow <command> --help` never dumps the full list — the global list stays on
-`ow --help`.
+`ow <command> --help` is scoped; the full list stays on `ow --help`.
 
-Output labels (English, quoted verbatim): `task:` task header
-(`N records, M failed` — every joined row counts, not just commands),
-`record:` real command, `intent:` agent sentence, `(reason:)`/`(output:)` on failures (distinct reasons collapse to `(reason: <first>; +N more)`, drilled via `--show N`). Budgets: success excerpts 2KB/300 chars shown, failures 16KB. Durations: `time: <total> … (max …)`; no duration = no time claimed.
+Output labels (English, quoted verbatim): `task:` header (`N records, M failed` — every joined row counts), `record:` command, `intent:` agent sentence, `(reason:)`/`(output:)` on failures (distinct reasons collapse to `(reason: <first>; +N more)`, drill via `--show N`). Budgets: success excerpts 2KB/300 chars, failures 16KB. Durations: `time: <total> … (max …)`; no duration = no time claimed.
 A `--since` window that starts before the oldest record is flagged as pruned
 (`log starts at <ISO>; older records were pruned by the ring cap`): the store drops old rows silently.
 
@@ -69,10 +66,11 @@ English human lines; stable English `--json` keys (old keys never change, new ke
 | `doctor --json` | `{checks[] ({name, ok, detail}), identity: {installed {sha8, dirty, time, binary8}\|null}}` |
 | `repeats --json` | `{window, dir, totals{records,groups}, groups[]}` (`command` masked, `workdirs`, `primaryWorkdir`, `count`, `durationMs`, `untimed`, `outputBytes`, `outputChars`, `inputBytes`, `tokensEst`, `sizedRuns`, `truncatedRuns`, `failures`, `errors`, `firstSeen`, `lastSeen`, `sessionCount`) |
 | `retries --json` | `{window, dir, totals{records,groups}, groups[]}` (same block + `successes`, `transitions`, `firstFailureAt`, `firstSuccessAfterAt`) |
-| `context --json` | `{schema: 1, sessionID, generatedAt, agent, models[], parentId, forkSessionId, forkBoundarySeq, skillLoads[{id,count,bytes}] (session-wide session_part skill rollup), reasoningNativeSession{bytes,chars,parts}, reasoningNativeActive{bytes,chars,parts} (active window only), reasoningNative (legacy session alias), fixedPrefix{entries[{key,chars,bytes,tokensEst}],totalChars,totalBytes,totalTokensEst,changedMidSession}, todos{writes,openAtEnd,maxPendingAgeMs}, fanOut{children,depth}, syntheticPrefixes[{hash,count,bytes}], totals{assistantRequests,promptTokens,outputTokens,reasoningTokens,cacheRead,cacheWrite,cost,cacheHitRate,cacheWriteReported,costReported,fixedPrefixCarriedTokens,fixedPrefixShareOfPrompt,reasoningPartsScanned,reasoningEmptyTextParts,latency{requests,ttftMsMed,ttftMsP90,streamMsMed,totalMsMed},toolOverflow{parts,truncatedParts,capHits,outputPaths}}, active{fromSeq,levelTokens,composition[]}, compactions[], crossings[], bands[], series? (cost+cacheWrite per point; only with --series), notes[], warnings[]}` — DB only; see notes/README |
-| `compare --json` | `{schema: 1, a{sessionID,meta,cacheWriteReported,forkSessionId,forkBoundarySeq,firstUserLength,totals,active,compactions,crossings[],topToolOutput[],normalized{costPerRequest,promptTokensPerRequest,reasoningShare,outputPerPrompt,cacheWritePerRequest}}, b{...}, delta{cost,promptTokens,cacheHitRate,avgContextTokens,assistantRequests,compactions,normalized{...same keys}}, levelDelta[], sameTaskHint, notes[]}` — deltas b-a (null side -> null); sameTaskHint: identical prompts >=80; cacheWrite mismatch warns; costReported:false -> cost deltas null; forks named |
+| `context --json` | `{schema: 1, sessionID, generatedAt, agent, models[], parentId, forkSessionId, forkBoundarySeq, skillLoads[{id,count,bytes}], reasoningNativeSession{bytes,chars,parts}, reasoningNativeActive{bytes,chars,parts}, reasoningNative (legacy alias), fixedPrefix{entries[{key,chars,bytes,tokensEst}],totalChars,totalBytes,totalTokensEst,changedMidSession}, todos{writes,openAtEnd,maxPendingAgeMs}, fanOut{children,depth}, syntheticPrefixes[{hash,count,bytes}], totals{assistantRequests,promptTokens,outputTokens,reasoningTokens,cacheRead,cacheWrite,cost,cacheHitRate,cacheWriteReported,costReported,fixedPrefixCarriedTokens,fixedPrefixShareOfPrompt,reasoningPartsScanned,reasoningEmptyTextParts,latency{requests,ttftMsMed,ttftMsP90,streamMsMed,totalMsMed},toolOverflow{parts,truncatedParts,capHits,outputPaths}}, active{fromSeq,levelTokens,composition[]}, compactions[], crossings[], bands[], series? (--series; per point cost+cacheWrite), notes[], warnings[]}` |
+| `compare --json` | `{schema: 1, a{sessionID,meta,cacheWriteReported,forkSessionId,forkBoundarySeq,firstUserLength,totals,active,compactions,crossings[],topToolOutput[],normalized{costPerRequest,promptTokensPerRequest,reasoningShare,outputPerPrompt,cacheWritePerRequest}}, b{...}, delta{cost,promptTokens,cacheHitRate,avgContextTokens,assistantRequests,compactions,normalized{...same keys}}, levelDelta[], sameTaskHint, notes[]}` — deltas b-a; null side -> null; sameTaskHint needs identical >=80-char prompts; costReported:false -> null cost deltas; forks named |
 | `stats --json` | `{schema: 1, window, rows[{date,requests,promptTokens,cacheRead,cacheWrite,cacheHitRate,cost,outputTokens,costKnownRequests,costZeroRequests,compactions,latency{requests,ttftMsMed,ttftMsP90,streamMsMed,totalMsMed},byModel{},byAgent{}}], totals, byModelTotals{}}` + `baseline{path,delta{totals,byModel[]}}` with --baseline (absent stays absent; schema mismatch exits 2) |
-| `digest --json` | `{schema: 1, generatedAt, window, dir, metrics{records,distinctCommands,groups,totalDurationMs,untimed,failures,errors,retries,retryTransitions,sleepMs,sleepRecords,sleepShare,outputBytes,outputChars,inputBytes,tokensEst,sizedRecords,truncatedRecords}, top[], topOutput[], byAgent[], byModel[], coverage{firstTimestamp,lastTimestamp,droppedRecords,sizedCoverage,modelKnownRecords,truncatedKnownRecords}} (human output prints one `coverage: sized X/Y · truncated-known A/B · model-known C/D · dropped <n>` line; `models:`/`agents:` headers carry known fractions; denominators never read 0 — they read n/a)` + `baseline{path,delta}` with `--baseline` (schema stays 1; new fields read absent on old baselines; `byModel` is empty until records carry a log model) |
+| `skills --json` | `{schema: 1, window, dir, session, totals{calls,skills,sessions,errors}, skills[{id,calls,sessions,errors,firstAt,lastAt}], sessions[{sessionID,title,directory,agent,parentId,rootId,firstAt,lastAt,calls,errors,skills[{id,calls,errors,firstAt,lastAt}]}], warnings[]}` (root+child rows, no double count; roll up by `rootId`; null id = `<unknown>`; ids/titles/dirs/agents masked) |
+| `digest --json` | `{schema: 1, generatedAt, window, dir, metrics{records,distinctCommands,groups,totalDurationMs,untimed,failures,errors,retries,retryTransitions,sleepMs,sleepRecords,sleepShare,outputBytes,outputChars,inputBytes,tokensEst,sizedRecords,truncatedRecords}, top[], topOutput[], byAgent[], byModel[], coverage{firstTimestamp,lastTimestamp,droppedRecords,sizedCoverage,modelKnownRecords,truncatedKnownRecords}} (human: one `coverage:` line; denominators n/a never 0)` + `baseline{path,delta}` with `--baseline` (schema 1; absent stays absent; `byModel` empty until records carry a log model) |
 | `version --json` | `{version, sha, time, dirty, sidecar}` |
 
 Full behavior: `ow --help` and `ow <command> --help` (verified against
@@ -80,19 +78,11 @@ the installed build; past writeups may describe removed commands).
 
 ## Questions this output answers
 
-- Which session fills its context fastest? `ow context <session>` —
-  `crossings[].requestsToReach` per level (e.g. requests to 150k); the
-  envelope `agent` is only the last assistant message's agent, not
-  per-request attribution. `ow compare` aligns two sessions on the same
-  fields (`levelDelta`).
-- How much does a compaction buy? `ow context` —
-  `compactions[].deltaTokens` (after − before level), `reductionPct` /
-  `effective` (level reduction ≥ 50%), and the before/after compositions.
+- Which session fills context fastest? `ow context <session>` `crossings[].requestsToReach` per level; envelope `agent` is only the last assistant's agent; `ow compare` aligns on `levelDelta`.
+- How much does a compaction buy? `ow context` `compactions[].deltaTokens`, `reductionPct`/`effective` (≥50%) and before/after compositions.
 - At which context level does the cache hit rate fall? `ow context` —
   `bands[].avgCacheHitRate` per prompt-token band.
-- How much room do skills/instructions take? `ow context` active
-  composition: the `synthetic` + `system` share is the v1 proxy (no
-  separate skill bucket exists in the store — see the envelope `notes`).
+- How much room do skills/instructions take? `ow context` active composition: `synthetic` + `system` share is the v1 proxy (no separate skill bucket; see `notes`).
 - What does the same work cost on two sessions/models? `ow compare` —
   `delta` plus normalized `costPerRequest` / `promptTokensPerRequest` /
   `reasoningShare` / `outputPerPrompt` per side.
@@ -103,10 +93,10 @@ the installed build; past writeups may describe removed commands).
   and `byModel[]` (same per log-carried model; empty when records carry none);
   `ow repeats` group `tokensEst` is the `~` output estimate per command.
 
-- Success rate / interrupted waste? `idleOutcome` (meta; sessions rows for bulk/graph ingest). No busy/idle durations (last-transition stamps, not durations — README).
+- Success rate / interrupted waste? `idleOutcome` (meta, sessions rows). No busy/idle durations (last-transition stamps, not durations — README).
 - TTFT trend per model? `latency.ttftMsMed` + pooled `byModelTotals`; `--baseline` deltas.
 - Compaction pressure? `stats` `compactions` per day.
-- Skill loads? `context` `skillLoads[]`.
+- Skill loads? `context` `skillLoads[]`; `ow skills [--since 7d]` lists per-skill and per-session skill tool-call loads with `parentId`/`rootId` (root vs child), errors and first/last timestamps (`ow skills <session>` scopes one exact session).
 - Fixed-prefix amortised share? `context` `totals.fixedPrefixShareOfPrompt`.
 
 ## Weekly loop (make the number move)
@@ -142,7 +132,7 @@ a lower bound, never as proof that nothing else failed.
   is not an independent execution count.
 - Claim durations only from explicit timings or tool-reported elapsed values: `ow show`'s
   `time:` line is such a timing, and a record without a duration is unknown, never zero.
-- `tokensEst` is an estimate (round(bytes/4), `~`), never measured. No honest per-record DB join exists; a strictly-filtered aggregate residual join (Δprompt − previous outputTokens) is possible and deferred. Absent size stats read null per record, never 0; aggregates sum sized records only. No excerpt = no `truncated` flag.
+- `tokensEst` is an estimate (round(bytes/4), `~`), never measured. No honest per-record DB join exists; a strictly-filtered aggregate residual join (Δprompt − previous outputTokens) is possible and deferred. Absent sizes read null, never 0; aggregates sum sized records only; no excerpt = no `truncated` flag.
 
 - `syntheticPrefixes` hashes are unsalted 32-bit: predictable templates are membership-verifiable by guessing — fingerprints, not anonymisation.
 - A repeated command is not proven wasted work without matching inputs, revision and target.

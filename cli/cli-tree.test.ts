@@ -22,12 +22,12 @@ const subagentRow = (child: string, agent: string, description: string, ts: stri
 describe("cli routing", () => {
   test("help lists every subcommand, --json and exit codes", () => {
     const text = helpText()
-    for (const word of ["doctor", "sessions", "show", "meta", "reads", "repeats", "retries", "digest", "version", "--json", "--help"]) {
+    for (const word of ["doctor", "sessions", "show", "meta", "reads", "repeats", "retries", "digest", "skills", "version", "--json", "--help"]) {
       expect(text).toContain(word)
     }
     expect(text).toContain("0 ok, 1 structural error, 2 usage error")
     expect(text).toContain("30m|3h|1d|1w")
-    expect(text).toContain("doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/stats/version")
+    expect(text).toContain("doctor/show/meta/sessions/reads/repeats/retries/digest/context/compare/stats/skills/version")
     for (const dropped of ["\n  up ", "\n  restart ", "\n  down ", "reconcile", "\n  ps ", "\n  logs ", "init", "render", "where", "ow.yaml"]) {
       expect(text).not.toContain(dropped)
     }
@@ -105,8 +105,8 @@ describe("--since readers guard + window envelope", () => {
     }
   })
 
-  test("the guard + help derive from SINCE_READERS (eight readers, shared tokens)", () => {
-    expect([...SINCE_READERS]).toEqual(["sessions", "show", "reads", "last", "repeats", "retries", "digest", "stats"])
+  test("the guard + help derive from SINCE_READERS (nine readers, shared tokens)", () => {
+    expect([...SINCE_READERS]).toEqual(["sessions", "show", "reads", "last", "repeats", "retries", "digest", "stats", "skills"])
     expect(helpText()).toContain(`window: 30m|3h|1d|1w (${SINCE_READERS.join("/")})`)
   })
 
