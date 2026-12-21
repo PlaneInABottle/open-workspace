@@ -39,11 +39,11 @@ ow show <session> --json              # stable machine output (English keys)
 ## What works
 
 - **`ow` observer:** session inventory, grouped task view with subagent trees, file reads, cost/tokens and JSON output — read-only over OpenCode's session store.
-- **Consumer skills (4):** `learn-from-mistake`, `ow`, `setup-ow`, `update`, snapshotted per client.
+- **Consumer skills (3):** `ow`, `setup-ow`, `update`, snapshotted per client.
 
 ## Consumer skill distribution
 
-`skills/<name>/SKILL.md` is the only hand-edited skill text. `pnpm build-skill-packs` snapshots each skill verbatim per client under `plugins/` with an `ow-` command-name prefix (OpenCode: `plugins/opencode/ow-<name>.md`). Install is a copy performed by your own agent through the `setup-ow` skill into project-local paths (OpenCode: `.opencode/commands/ow-<name>.md`), with human approval before every write. Pack files are self-contained — the copied file carries the full skill text, so no further install step is needed for content. An unprefixed or global binding (for example `~/.config/opencode/commands/learn-from-mistake.md`) is separate manual configuration, never written by the product; project-local-only is the rule unless the user explicitly asks for wider scope.
+`skills/<name>/SKILL.md` is the only hand-edited skill text. `pnpm build-skill-packs` snapshots each skill verbatim per client under `plugins/` with an `ow-` command-name prefix (OpenCode: `plugins/opencode/ow-<name>.md`). Install is a copy performed by your own agent through the `setup-ow` skill into project-local paths (OpenCode: `.opencode/commands/ow-<name>.md`), with human approval before every write. Pack files are self-contained — the copied file carries the full skill text, so no further install step is needed for content. An unprefixed or global binding (for example `~/.config/opencode/commands/ow.md`) is separate manual configuration, never written by the product; project-local-only is the rule unless the user explicitly asks for wider scope.
 
 ## Security boundary
 

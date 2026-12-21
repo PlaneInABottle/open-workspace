@@ -257,22 +257,27 @@ test('skills and packs never teach the retired session verbs', async () => {
   }
 });
 
-test('learn-from-mistake packs never reference removed learning producers', async () => {
-  // The receipt/runId/dashboard-activity learning backend is gone: the skill
-  // teaches transcript + completed-session ow output instead. A match here is
-  // always a stale instruction, never a denial statement (this skill carries
-  // no "there is no receipt" prose). The ow-runtime "no dashboard" non-goal
-  // lives in a different skill, so this scan stays scoped to learn-from-mistake.
+test('skill packs never reference removed learning producers', async () => {
+  // The receipt/runId/dashboard-activity learning backend is gone: skills
+  // teach transcript + completed-session ow output instead. A match here is
+  // always a stale instruction, never a denial statement (skills carry no
+  // "there is no receipt" prose).
   const staleProducerPattern = /environment_verify|runId|receipt|dashboard|failure signature/i;
-  const canonical = join(skillsDir, 'learn-from-mistake', 'SKILL.md');
-  const canonicalText = await readFile(canonical, 'utf8');
-  assert.doesNotMatch(canonicalText, staleProducerPattern, `${canonical}: no removed learning-producer reference`);
-  assert.ok(canonicalText.startsWith('---\nname: learn-from-mistake\n'), `${canonical}: intact canonical frontmatter`);
-  for (const client of clients) {
-    const file = packPath(pluginsDir, client, 'learn-from-mistake');
+  const collect = async (root: string): Promise<string[]> => {
+    const out: string[] = [];
+    const walk = async (dir: string) => {
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) await walk(full);
+        else if (entry.isFile() && entry.name.endsWith('.md')) out.push(full);
+      }
+    };
+    await walk(root);
+    return out.sort();
+  };
+  for (const file of [...(await collect(skillsDir)), ...(await collect(pluginsDir))]) {
     const text = await readFile(file, 'utf8');
     assert.doesNotMatch(text, staleProducerPattern, `${file}: no removed learning-producer reference`);
-    assert.ok(text.startsWith('---\nname: ow-learn-from-mistake\n'), `${file}: intact ow- command frontmatter`);
   }
 });
 
@@ -333,7 +338,7 @@ test('stale→refresh walkthrough: byte-compare reports per-skill current/update
   const normalize = (installed: string) => installed.replace(/^name: ow-/m, 'name: ');
   const dest = (skill: string) => join(commandsDir, `ow-${skill}.md`);
 
-  const currentSkill = 'learn-from-mistake';
+  const currentSkill = 'setup-ow';
   const staleSkill = 'update';
   const missingSkill = 'ow';
   const currentServed = await served(currentSkill);
