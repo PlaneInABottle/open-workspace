@@ -155,10 +155,33 @@ for name in $(grep '^  --since  ' "$OUT/help.old.out" | sed 's/.*(\(.*\))$/\1/' 
 done
 run_case_window_json sessions sessions --json --log "$FIX/shell-events.jsonl"
 
-# doctor: envelope keys + exit code only (wall-clock fields vary by construction)
-"$OLD" doctor --json >"$OUT/doctor.old.out" 2>/dev/null
+# doctor: envelope keys + exit code only (wall-clock fields vary by construction).
+# Use a fresh, hermetic fixture so live log size and observer caps cannot make the
+# baseline and current binaries disagree on exit status.
+DOCTOR_LOG="$OUT/doctor-log.jsonl"
+DOCTOR_DB="$OUT/doctor.db"
+python3 - "$DOCTOR_LOG" "$DOCTOR_DB" <<'EOF'
+import json, sqlite3, sys, time
+stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+with open(sys.argv[1], "w") as log:
+    log.write(json.dumps({
+        "timestamp": stamp, "sessionID": "ses_parity", "command": "true",
+        "workdir": "/tmp/ow-parity", "outcome": "success", "exitCode": 0, "durationMs": 1,
+    }) + "\n")
+    log.write(json.dumps({
+        "timestamp": stamp, "sessionID": "ses_parity", "kind": "file-edit",
+        "tool": "edit", "path": "parity.ts", "workdir": "/tmp/ow-parity",
+        "outcome": "completed", "durationMs": 1,
+    }) + "\n")
+db = sqlite3.connect(sys.argv[2])
+db.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY)")
+db.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)")
+db.commit()
+db.close()
+EOF
+"$OLD" doctor --json --log "$DOCTOR_LOG" --db "$DOCTOR_DB" >"$OUT/doctor.old.out" 2>"$OUT/doctor.old.err"
 old_code=$?
-"$NEW" doctor --json >"$OUT/doctor.new.out" 2>/dev/null
+"$NEW" doctor --json --log "$DOCTOR_LOG" --db "$DOCTOR_DB" >"$OUT/doctor.new.out" 2>"$OUT/doctor.new.err"
 new_code=$?
 python3 - "$OUT" <<'EOF'
 import json, sys
@@ -203,8 +226,8 @@ if ! grep -qxE "installed=(None|\['binary8', 'dirty', 'sha8', 'time'\])" "$OUT/d
   echo "PARITY FAIL(identity keys): installed shape"
   fail=1
 fi
-if [ "$old_code" != "$new_code" ]; then
-  echo "PARITY FAIL(exit $old_code vs $new_code): doctor"
+if [ "$old_code" != "0" ] || [ "$new_code" != "0" ]; then
+  echo "PARITY FAIL(doctor exit $old_code vs $new_code, want 0/0)"
   fail=1
 fi
 
