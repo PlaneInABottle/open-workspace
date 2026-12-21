@@ -572,10 +572,73 @@ export type SessionInfo = {
   /** session_v2 idle_outcome (succeeded/failed/interrupted); null when the
    * session has not gone idle or the store carries none. */
   idleOutcome: string | null
+  /** session_v2 lifecycle timestamps (ISO-8601 UTC); null when absent. time_busy/time_idle
+   * are the LAST busy/idle transition (overwritten per turn), not durations. */
+  createdAt: string | null
+  updatedAt: string | null
+  lastIdleAt: string | null
+  lastBusyAt: string | null
   cost: number | null
   /** False when cost 0 beside real tokens (provider reports no price). */
   costReported: boolean
   tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | null
+}
+
+/** Epoch-ms column to ISO-8601 UTC; null for missing, non-finite, <=0 or unrepresentable values. */
+export const epochIso = (value: unknown): string | null => {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date.toISOString()
+}
+
+/** Outcome and last-idle suffix for human session/tree lines; empty when neither is known. */
+export const formatLifecycle = (s: { idleOutcome: string | null; lastIdleAt: string | null }): string => {
+  const parts: string[] = []
+  if (s.idleOutcome) parts.push(`outcome: ${s.idleOutcome}`)
+  if (s.lastIdleAt) parts.push(`last idle: ${s.lastIdleAt}`)
+  return parts.length > 0 ? ` | ${parts.join(" · ")}` : ""
+}
+
+export type SessionLifecycle = {
+  idleOutcome: string | null
+  createdAt: string | null
+  updatedAt: string | null
+  lastIdleAt: string | null
+  lastBusyAt: string | null
+}
+
+/** Batched session_v2 lifecycle read for a set of ids (100 per query, never per node). Columns come from PRAGMA, so stores without them degrade to absent (null) entries; a missing DB yields an empty map. */
+export const readSessionLifecycle = (ids: string[], dbPath?: string): Map<string, SessionLifecycle> => {
+  const out = new Map<string, SessionLifecycle>()
+  if (ids.length === 0) return out
+  try {
+    const db = new Database(dbPath ?? DEFAULT_DB_PATH, { readonly: true })
+    try {
+      const present = new Set((db.query("PRAGMA table_info(session_v2)").all() as { name: unknown }[]).flatMap((r) => (typeof r.name === "string" ? [r.name] : [])))
+      const cols = ["idle_outcome", "time_created", "time_updated", "time_busy", "time_idle"].filter((c) => present.has(c))
+      if (cols.length > 0) {
+        for (let i = 0; i < ids.length; i += 100) {
+          const batch = ids.slice(i, i + 100)
+          const rows = db.query("SELECT id, " + cols.join(", ") + " FROM session_v2 WHERE id IN (" + batch.map(() => "?").join(",") + ")").all(...batch) as Record<string, unknown>[]
+          for (const row of rows) {
+            if (typeof row.id !== "string") continue
+            out.set(row.id, {
+              idleOutcome: typeof row.idle_outcome === "string" && row.idle_outcome.length > 0 ? maskText(row.idle_outcome) : null,
+              createdAt: epochIso(row.time_created),
+              updatedAt: epochIso(row.time_updated),
+              lastBusyAt: epochIso(row.time_busy),
+              lastIdleAt: epochIso(row.time_idle),
+            })
+          }
+        }
+      }
+    } finally {
+      db.close()
+    }
+  } catch {
+    // lifecycle is best-effort: nodes render without it
+  }
+  return out
 }
 
 export const listSessions = async (options: {
@@ -598,7 +661,7 @@ export const listSessions = async (options: {
     options.warnings?.push(`shell log unreadable (${maskText(logPath)}): ${maskText(String(error).slice(0, 160))}`)
     return []
   }
-  const by = new Map<string, { commands: number; fileEdits: number; fails: number; first: string | null; last: string | null; workdir: string | null; parentId: string | null; forkSessionId: string | null; title: string | null; directory: string | null; idleOutcome: string | null; cost: number | null; costReported: boolean; tokens: SessionInfo["tokens"] }>()
+  const by = new Map<string, { commands: number; fileEdits: number; fails: number; first: string | null; last: string | null; workdir: string | null; parentId: string | null; forkSessionId: string | null; title: string | null; directory: string | null; idleOutcome: string | null; createdAt: string | null; updatedAt: string | null; lastIdleAt: string | null; lastBusyAt: string | null; cost: number | null; costReported: boolean; tokens: SessionInfo["tokens"] }>()
   let invalid = 0
   for (const line of text.split("\n")) {
     const trimmed = line.trim()
@@ -624,7 +687,7 @@ export const listSessions = async (options: {
     if (options.sinceMs && (!ts || Date.parse(ts) < now - options.sinceMs)) continue
     if (options.dir && typeof record.workdir === "string" && !record.workdir.startsWith(options.dir)) continue
     if (options.dir && typeof record.workdir !== "string" && record.kind === "file-edit") continue
-    const entry = by.get(record.sessionID) ?? { commands: 0, fileEdits: 0, fails: 0, first: null, last: null, workdir: null, parentId: null, forkSessionId: null, title: null, directory: null, idleOutcome: null, cost: null, costReported: true, tokens: null }
+    const entry = by.get(record.sessionID) ?? { commands: 0, fileEdits: 0, fails: 0, first: null, last: null, workdir: null, parentId: null, forkSessionId: null, title: null, directory: null, idleOutcome: null, createdAt: null, updatedAt: null, lastIdleAt: null, lastBusyAt: null, cost: null, costReported: true, tokens: null }
     if (record.kind === "file-edit") entry.fileEdits += 1
     else entry.commands += 1
     if (record.outcome === "failure" || record.outcome === "error") entry.fails += 1
@@ -643,7 +706,7 @@ export const listSessions = async (options: {
     try {
       const db = new Database(options.dbPath ?? DEFAULT_DB_PATH, { readonly: true })
       try {
-        const wanted = ["directory", "parent_id", "fork_session_id", "title", "idle_outcome", "cost", "tokens_input", "tokens_output", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write"]
+        const wanted = ["directory", "parent_id", "fork_session_id", "title", "idle_outcome", "time_created", "time_updated", "time_busy", "time_idle", "cost", "tokens_input", "tokens_output", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write"]
         const present = new Set((db.query("PRAGMA table_info(session_v2)").all() as { name: unknown }[]).flatMap((r) => (typeof r.name === "string" ? [r.name] : [])))
         const selected = wanted.filter((c) => present.has(c))
         const selectList = ["id", ...selected].join(", ")
@@ -664,6 +727,10 @@ export const listSessions = async (options: {
             if (typeof row.fork_session_id === "string" && row.fork_session_id.length > 0) entry.forkSessionId = row.fork_session_id
             if (typeof row.title === "string" && row.title.length > 0) entry.title = row.title
             if (typeof row.idle_outcome === "string" && row.idle_outcome.length > 0) entry.idleOutcome = row.idle_outcome
+            entry.createdAt = epochIso(row.time_created)
+            entry.updatedAt = epochIso(row.time_updated)
+            entry.lastBusyAt = epochIso(row.time_busy)
+            entry.lastIdleAt = epochIso(row.time_idle)
             entry.cost = numOrNull(row.cost)
             if (selected.some((c) => c.startsWith("tokens_"))) {
               entry.tokens = {
@@ -799,6 +866,11 @@ export type SessionMeta = {
    * turn, verified live), not accumulated durations, so no busy/idle
    * duration is emitted: a total cannot be derived from them honestly. */
   idleOutcome: string | null
+  /** session_v2 lifecycle timestamps (ISO-8601 UTC); null when absent. Last transitions, not durations. */
+  createdAt: string | null
+  updatedAt: string | null
+  lastIdleAt: string | null
+  lastBusyAt: string | null
   /** session_v2 agent column (the session agent itself, as opposed to the
    * last assistant message agent); null when absent. */
   sessionAgent: string | null
@@ -813,7 +885,7 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
   const empty: SessionMeta = {
     sessionID: options.sessionID, title: null, directory: null, cost: null, costReported: true,
     tokens: null, additions: null, deletions: null, files: null, userTurns: 0, assistantTurns: 0, compactions: 0, lastWord: null, models: [],
-    avgContextTokens: null, maxContextTokens: null, cacheHitRate: null, cacheWriteReported: false, fanOut: { children: 0, depth: null }, parentId: null, forkSessionId: null, idleOutcome: null, sessionAgent: null, sessionModel: null, forkBoundarySeq: null,
+    avgContextTokens: null, maxContextTokens: null, cacheHitRate: null, cacheWriteReported: false, fanOut: { children: 0, depth: null }, parentId: null, forkSessionId: null, idleOutcome: null, createdAt: null, updatedAt: null, lastIdleAt: null, lastBusyAt: null, sessionAgent: null, sessionModel: null, forkBoundarySeq: null,
   }
   try {
     const { Database } = await import("bun:sqlite")
@@ -908,12 +980,16 @@ export const sessionMeta = async (options: { dbPath?: string; sessionID: string 
       }
       try {
         const extraCols = (db.query("PRAGMA table_info(session_v2)").all() as { name: unknown }[]).flatMap((r) => (typeof r.name === "string" ? [r.name] : []))
-        const wanted = ["agent", "model", "idle_outcome", "fork_boundary"].filter((c) => extraCols.includes(c))
+        const wanted = ["agent", "model", "idle_outcome", "fork_boundary", "time_created", "time_updated", "time_busy", "time_idle"].filter((c) => extraCols.includes(c))
         if (wanted.length > 0) {
           const extra = db.query("SELECT " + wanted.join(", ") + " FROM session_v2 WHERE id = ?").get(options.sessionID) as Dict | null
           if (extra) {
             if (typeof extra.agent === "string" && extra.agent.length > 0) meta.sessionAgent = maskText(extra.agent)
             if (typeof extra.idle_outcome === "string" && extra.idle_outcome.length > 0) meta.idleOutcome = maskText(extra.idle_outcome)
+            meta.createdAt = epochIso(extra.time_created)
+            meta.updatedAt = epochIso(extra.time_updated)
+            meta.lastBusyAt = epochIso(extra.time_busy)
+            meta.lastIdleAt = epochIso(extra.time_idle)
             if (typeof extra.model === "string" && extra.model.length > 0) {
               let modelId: string | null = null
               try {
@@ -1029,6 +1105,10 @@ export const formatMeta = (meta: SessionMeta): string => {
   if (meta.additions !== null || meta.deletions !== null) out.push(`changes: +${meta.additions ?? "?"} -${meta.deletions ?? "?"} (${meta.files ?? "?"} files)`)
   out.push(`turns: ${meta.userTurns} user / ${meta.assistantTurns} assistant${meta.compactions > 0 ? ` / ${meta.compactions} compaction` : ""}`)
   if (meta.idleOutcome) out.push(`outcome: ${meta.idleOutcome}`)
+  if (meta.createdAt) out.push(`created: ${meta.createdAt}`)
+  if (meta.updatedAt) out.push(`updated: ${meta.updatedAt}`)
+  if (meta.lastIdleAt) out.push(`last idle: ${meta.lastIdleAt}`)
+  if (meta.lastBusyAt) out.push(`last busy: ${meta.lastBusyAt}`)
   if (meta.sessionAgent) out.push(`agent: ${meta.sessionAgent}`)
   if (meta.sessionModel) out.push(`session model: ${meta.sessionModel}`)
   if (meta.lastWord) out.push(`last word: ${meta.lastWord}`)
@@ -1056,7 +1136,7 @@ export const formatSessions = (sessions: SessionInfo[]): string => {
   for (const [dir, list] of byDir) {
     out.push(`## ${maskText(dir)}`)
     for (const s of list) {
-      out.push(`${s.sessionID} — ${s.commands} commands${s.fileEdits > 0 ? ` + ${s.fileEdits} files` : ""}${s.fails > 0 ? `, ${s.fails} failed` : ""} | ${s.first ?? "?"} → ${s.last ?? "?"}`)
+      out.push(`${s.sessionID} — ${s.commands} commands${s.fileEdits > 0 ? ` + ${s.fileEdits} files` : ""}${s.fails > 0 ? `, ${s.fails} failed` : ""} | ${s.first ?? "?"} → ${s.last ?? "?"}${formatLifecycle(s)}`)
     }
   }
   return out.join("\n")

@@ -39,9 +39,9 @@ English human lines; stable English `--json` keys (old keys never change, new ke
 
 | command | envelope |
 |---|---|
-| `sessions --json` | `{schema:1,sessions[],window,coverage,warnings}` (rows: stored `parentId,forkSessionId,title,directory,idleOutcome,cost,costReported,tokens{}`) |
-| `show --json` | `{session,warnings,groups,tree?,window}` |
-| `meta --json` | `{schema:1,meta,warning}` (meta adds avg/max context, cacheHitRate, cacheWriteReported, fanOut, idleOutcome, sessionAgent, sessionModel, forkBoundarySeq) |
+| `sessions --json` | `{schema:1,sessions[],window,coverage,warnings}` (rows: stored `parentId,forkSessionId,title,directory,idleOutcome,cost,costReported,tokens{}`; additive `createdAt,updatedAt,lastIdleAt,lastBusyAt` = ISO-8601 or null, last transitions not durations) |
+| `show --json` | `{session,warnings,groups,tree?,window}` (with `--tree`, each node keeps `sessionID`/`children` and adds `idleOutcome`/`lastIdleAt`, null when absent; last transitions, not durations) |
+| `meta --json` | `{schema:1,meta,warning}` (meta adds avg/max context, cacheHitRate, cacheWriteReported, fanOut, idleOutcome, sessionAgent, sessionModel, forkBoundarySeq, createdAt, updatedAt, lastIdleAt, lastBusyAt; timestamps are last transitions, never durations) |
 | `reads --json` | `{schema:1,session,reads[],window,warnings}` (reads add sizedRuns, outputBytes, tokensEst, durationMs; null unsized) |
 | `doctor --json` | `{checks[] ({name,ok,detail}),identity:{installed{sha8,dirty,time,binary8}\|null}}` |
 | `repeats --json` | `{window,dir,totals{records,groups},groups[]}` (`command` masked,`workdirs`,`primaryWorkdir`,`count`,`durationMs`,`untimed`,`outputBytes`,`outputChars`,`inputBytes`,`tokensEst`,`sizedRuns`,`truncatedRuns`,`failures`,`errors`,`firstSeen`,`lastSeen`,`sessionCount`) |

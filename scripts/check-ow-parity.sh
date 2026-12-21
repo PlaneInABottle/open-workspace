@@ -44,7 +44,8 @@ strip_warnings() {
 
 # Additive root schema:1 plus per-session session_v2 summary keys
 # (parentId/forkSessionId/title/directory/idleOutcome/cost/costReported/
-# tokens) are asserted present on the new side, then stripped by a JSON
+# tokens) and lifecycle timestamps (createdAt/updatedAt/lastIdleAt/lastBusyAt)
+# are asserted present on the new side, then stripped by a JSON
 # walk (key order preserved; compact separators match JSON.stringify for
 # the fixture bytes) so every remaining byte stays byte-compared.
 strip_session_summary() {
@@ -55,7 +56,7 @@ d = json.loads(raw)
 if d.get("schema") != 1:
     sys.exit("schema key missing on new")
 del d["schema"]
-want = {"parentId", "forkSessionId", "title", "directory", "idleOutcome", "cost", "costReported", "tokens"}
+want = {"parentId", "forkSessionId", "title", "directory", "idleOutcome", "cost", "costReported", "tokens", "createdAt", "updatedAt", "lastIdleAt", "lastBusyAt"}
 for s in d.get("sessions", []):
     missing = want - set(s)
     if missing:

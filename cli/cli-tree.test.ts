@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
 import { COMMANDS, helpText, parseArgs, run, SINCE_READERS, toSessionsJson, toShowJson } from "./cli"
-import { buildTree, formatTree, parseSpawnLinks, treeIds } from "./tree"
+import { buildTree, formatTree, parseSpawnLinks, treeIds, treeIdsWithStatus } from "./tree"
 import { groupByTask, sinceWindow, windowNotice, type EnrichedRecord } from "./join"
 
 const rec = (over: Record<string, unknown>): EnrichedRecord => over as EnrichedRecord
@@ -227,14 +227,14 @@ describe("--since readers guard + window envelope", () => {
 describe("cli --json shapes", () => {
   test("sessions envelope keeps stable English keys", () => {
     const payload = toSessionsJson([
-      { sessionID: "s1", commands: 2, fileEdits: 1, fails: 0, first: "a", last: "b", workdir: "/w", parentId: null, forkSessionId: null, title: "T", directory: "/w", idleOutcome: "succeeded", cost: 0, costReported: false, tokens: { input: 10, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 } },
+      { sessionID: "s1", commands: 2, fileEdits: 1, fails: 0, first: "a", last: "b", workdir: "/w", parentId: null, forkSessionId: null, title: "T", directory: "/w", idleOutcome: "succeeded", createdAt: null, updatedAt: null, lastIdleAt: null, lastBusyAt: null, cost: 0, costReported: false, tokens: { input: 10, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 } },
     ])
     expect(Object.keys(payload)).toEqual(["schema", "sessions", "window", "coverage", "warnings"])
     expect(payload.schema).toBe(1)
     expect(payload.window).toBeNull()
     expect(payload.coverage).toBeNull()
     expect(Object.keys(payload.sessions[0]).sort()).toEqual(
-      ["commands", "cost", "costReported", "directory", "fails", "fileEdits", "first", "forkSessionId", "idleOutcome", "last", "parentId", "sessionID", "title", "tokens", "workdir"].sort(),
+      ["commands", "createdAt", "cost", "costReported", "directory", "fails", "fileEdits", "first", "forkSessionId", "idleOutcome", "last", "lastBusyAt", "lastIdleAt", "parentId", "sessionID", "title", "tokens", "updatedAt", "workdir"].sort(),
     )
     expect(() => JSON.stringify(payload)).not.toThrow()
   })
@@ -412,5 +412,33 @@ describe("retired session verbs refuse loud (exit 2 with the usage list, never s
       console.error = savedError
     }
     expect(`${out.join("\n")}\n${err.join("\n")}`).toContain("usage: ow <command>")
+  })
+})
+
+describe("tree status (additive)", () => {
+  test("treeIdsWithStatus keeps sessionID/children and adds idleOutcome/lastIdleAt per node", () => {
+    const by = new Map<string, EnrichedRecord[]>()
+    by.set("ses_parent", [subagentRow("ses_child", "explore", "job", "2026-10-05T10:01:00.000Z")])
+    by.set("ses_child", [rec({ command: "ls", outcome: "success", taskRef: "t", timestamp: "2026-10-05T10:02:00.000Z", sessionID: "ses_child" })])
+    const root = buildTree("ses_parent", by)
+    const status = new Map([["ses_child", { idleOutcome: "failed", createdAt: null, updatedAt: null, lastBusyAt: null, lastIdleAt: "2026-10-05T10:03:00.000Z" }]])
+    const json = treeIdsWithStatus(root, status)
+    expect(json).toEqual({
+      sessionID: "ses_parent",
+      idleOutcome: null,
+      lastIdleAt: null,
+      children: [{ sessionID: "ses_child", idleOutcome: "failed", lastIdleAt: "2026-10-05T10:03:00.000Z", children: [] }],
+    })
+    expect(treeIds(root)).toEqual({ sessionID: "ses_parent", children: [{ sessionID: "ses_child", children: [] }] })
+  })
+
+  test("formatTree shows outcome and last idle on each node header when known", () => {
+    const by = new Map<string, EnrichedRecord[]>()
+    by.set("ses_parent", [subagentRow("ses_child", "explore", "job", "2026-10-05T10:01:00.000Z")])
+    by.set("ses_child", [rec({ command: "ls", outcome: "success", taskRef: "t", timestamp: "2026-10-05T10:02:00.000Z", sessionID: "ses_child" })])
+    const status = new Map([["ses_child", { idleOutcome: "succeeded", createdAt: null, updatedAt: null, lastBusyAt: null, lastIdleAt: "2026-10-05T10:03:00.000Z" }]])
+    const text = formatTree(buildTree("ses_parent", by), by, { status })
+    expect(text).toContain("| outcome: succeeded · last idle: 2026-10-05T10:03:00.000Z")
+    expect(formatTree(buildTree("ses_parent", by), by)).not.toContain("outcome:")
   })
 })

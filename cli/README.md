@@ -178,11 +178,21 @@ still render with `intent: null`).
 
 `sessions --json` rows also carry the stored session_v2 summary
 (`parentId`, `forkSessionId`, `title`, `directory`, `idleOutcome`, `cost`,
-`costReported`, `tokens{input,output,reasoning,cacheRead,cacheWrite}`) from
-one batched read (100 ids per query, columns picked by PRAGMA so minimal
+`costReported`, `tokens{input,output,reasoning,cacheRead,cacheWrite}`, and the
+additive lifecycle timestamps `createdAt`/`updatedAt`/`lastIdleAt`/`lastBusyAt`)
+from one batched read (100 ids per query, columns picked by PRAGMA so minimal
 stores degrade to nulls): a single export feeds graph joins without
 per-session meta calls. The `meta`/`sessions`/`reads` JSON roots carry
 additive `schema: 1`.
+
+Lifecycle timestamps are ISO-8601 UTC strings converted from the stored
+epoch-ms columns; a missing, non-positive or non-finite value (or a store
+without the column) is `null`, never a guess. `createdAt`/`updatedAt` come from
+`time_created`/`time_updated`; `lastIdleAt`/`lastBusyAt` come from `time_idle`/
+`time_busy`. These are the timestamps of the LAST transition (the columns are
+overwritten per turn), not accumulated durations: no duration field is emitted,
+and none is derived by subtraction. The human `sessions` line appends
+`| outcome: <idleOutcome> · last idle: <ISO>` only when those values are known.
 
 ## Repeats and retries (shell log only)
 
@@ -630,15 +640,15 @@ null until the session goes idle), `sessionAgent` and `sessionModel` (the
 session_v2 columns themselves, as opposed to the last assistant message's
 agent/model), and `forkBoundarySeq` (the source-session seq of
 `fork_boundary.messageID`; null when not a fork or unresolved, and an
-unresolved boundary also returns a warning). No busy/idle durations are
-emitted: verified live against the store (readonly), `time_busy` and
-`time_idle` are epoch-millisecond timestamps of the LAST busy/idle
-transition \u2014 their values sit in the `time_created` magnitude,
-`time_updated - time_created` is the session span they do not sum to, and
-`time_idle - time_busy` tracks only the last segment (it goes negative on
-long-lived sessions) \u2014 so an accumulated busy/idle total cannot be
-derived from them honestly. Unknown stays null, never 0. When the DB cannot be opened at all, meta
-warns `meta unreadable: <reason>` — distinct from `session not in db`.
+unresolved boundary also returns a warning). Meta also carries additive
+`createdAt`/`updatedAt`/`lastIdleAt`/`lastBusyAt` (ISO-8601 UTC, or null): the
+lifecycle timestamps of the LAST transition, not durations. `time_busy` and
+`time_idle` are epoch-millisecond timestamps of the last busy and idle
+transitions, overwritten per turn, so durations are not derived: subtracting
+them gives a last-segment value that is not a session total. Unknown stays null,
+never 0. The human `meta` output adds `created:`, `updated:`, `last idle:` and
+`last busy:` lines only for non-null values. When the DB cannot be opened at
+all, meta warns `meta unreadable: <reason>` — distinct from `session not in db`.
 
 ## Masking (single point)
 

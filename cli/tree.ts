@@ -1,4 +1,4 @@
-import { childSessions, formatGrouped, groupByTask, joinSession, maskText, type EnrichedRecord } from "./join"
+import { childSessions, formatGrouped, formatLifecycle, groupByTask, joinSession, maskText, type EnrichedRecord, type SessionLifecycle } from "./join"
 
 type Dict = Record<string, unknown>
 
@@ -115,8 +115,20 @@ export const buildTree = (parentID: string, recordsBy: Map<string, EnrichedRecor
 export type TreeIds = { sessionID: string; children: TreeIds[] }
 export const treeIds = (node: TreeNode): TreeIds => ({
   sessionID: node.sessionID,
-  children: node.children.map(treeIds),
+  children: node.children.map((child) => treeIds(child)),
 })
+
+/** Additive tree JSON: each node also carries its stored session_v2 outcome and last-idle timestamp (null when absent). */
+export type TreeStatusIds = TreeIds & { idleOutcome: string | null; lastIdleAt: string | null; children: TreeStatusIds[] }
+export const treeIdsWithStatus = (node: TreeNode, status: Map<string, SessionLifecycle>): TreeStatusIds => {
+  const own = status.get(node.sessionID)
+  return {
+    sessionID: node.sessionID,
+    idleOutcome: own?.idleOutcome ?? null,
+    lastIdleAt: own?.lastIdleAt ?? null,
+    children: node.children.map((child) => treeIdsWithStatus(child, status)),
+  }
+}
 
 /**
  * Load every session in a task tree: the parent, childSessions() (DB
@@ -168,19 +180,19 @@ export const loadTreeRecords = async (options: {
 export const formatTree = (
   root: TreeNode,
   recordsBy: Map<string, EnrichedRecord[]>,
-  options: { full?: boolean; sectionBudget?: number } = {},
+  options: { full?: boolean; sectionBudget?: number; status?: Map<string, SessionLifecycle> } = {},
 ): string => {
   const lines: string[] = []
   const render = (node: TreeNode, depth: number): void => {
     const pad = "  ".repeat(depth)
     const short = node.sessionID.slice(0, 13)
     if (depth === 0) {
-      lines.push(`${pad}session ${short}`)
+      lines.push(`${pad}session ${short}${formatLifecycle(options.status?.get(node.sessionID) ?? { idleOutcome: null, lastIdleAt: null })}`)
     } else {
       const who = node.link?.agent ? ` [${maskText(node.link.agent)}]` : ""
       const what = node.link?.description ? ` ${maskText(node.link.description.slice(0, 80))}` : ""
       const orphan = node.link ? "" : " (unlinked)"
-      lines.push(`${pad}↳ child${who}${what} — ${short}${orphan}`)
+      lines.push(`${pad}↳ child${who}${what} — ${short}${orphan}${formatLifecycle(options.status?.get(node.sessionID) ?? { idleOutcome: null, lastIdleAt: null })}`)
     }
     const records = recordsBy.get(node.sessionID) ?? []
     if (records.length === 0) {

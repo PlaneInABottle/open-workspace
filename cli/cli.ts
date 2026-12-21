@@ -18,6 +18,7 @@ import {
   parseSince,
   readDigest,
   readLogBounds,
+  readSessionLifecycle,
   sessionMeta,
   showLine,
   timedSummary,
@@ -50,7 +51,7 @@ import {
   readDigestBaselineFile,
   toDigestJson,
 } from "./digest"
-import { buildTree, formatTree, loadTreeRecords, treeIds } from "./tree"
+import { buildTree, formatTree, loadTreeRecords, treeIds, treeIdsWithStatus, type TreeStatusIds } from "./tree"
 import { analyzeSessionDetailed, formatContext, parseLevels, toContextJson } from "./context"
 import { buildCompare, formatCompare } from "./compare"
 import { formatStats, parseStatsBaseline, readStatsBaselineFile, statsBaselineDelta, statsOf, toStatsJson } from "./stats"
@@ -339,7 +340,7 @@ export const toShowJson = (
   sessionID: string,
   warnings: string[],
   groups: ReturnType<typeof groupByTask>,
-  tree?: ReturnType<typeof treeIds>,
+  tree?: TreeStatusIds,
   window: SinceWindow | null = null,
 ) => (tree ? { session: sessionID, warnings, groups, tree, window } : { session: sessionID, warnings, groups, window })
 
@@ -916,10 +917,12 @@ export const run = async (argv: string[]): Promise<number> => {
     return 0
   }
   if (treeMode) {
+    // One batched session_v2 lifecycle read for every node (never per node).
+    const status = readSessionLifecycle([...filtered.keys()], flag(flags, "--db"))
     if (json) {
-      console.log(JSON.stringify(toShowJson(sid, warnings, groups, treeIds(buildTree(sid, filtered)), window)))
+      console.log(JSON.stringify(toShowJson(sid, warnings, groups, treeIdsWithStatus(buildTree(sid, filtered), status), window)))
     } else {
-      const text = formatTree(buildTree(sid, filtered), filtered, { full, sectionBudget })
+      const text = formatTree(buildTree(sid, filtered), filtered, { full, sectionBudget, status })
       // Honest empty (grouped/tree only — --flat streams records, never a line).
       if (text.length > 0) console.log(text)
       else console.log(`no records ${storeWindow(logPath, window)}`)
