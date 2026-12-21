@@ -11,8 +11,8 @@ description: "Observe shell history and skill loads with the ow CLI (sessions/sh
 
 ```sh
 ow doctor                  # health first, and whenever results look wrong
-ow sessions --since 1d     # find a session
-ow show <session>          # what ran; add --show-fails for failures
+ow sessions --since 1d     # find a session (outcome + lifecycle timestamps in --json)
+ow show <session>          # what ran; add --show-fails for failures, --tree for subtask/status tree
 ow last <pattern>          # newest successful command matching <pattern>
 ow repeats --since 5d      # what repeats most (exact command text, any worktree)
 ow retries --since 1d      # failed then later succeeded
@@ -58,7 +58,7 @@ Full behavior: `ow --help`, `ow <command> --help` (verified on the installed bui
 ## Questions this output answers
 
 - Which session fills context fastest? `ow context <session>` `crossings[].requestsToReach` per level; `agent` is only the last assistant's agent; `ow compare` aligns on `levelDelta`.
-- How much does a compaction buy? `ow context` `compactions[].deltaTokens`, `reductionPct`/`effective` (≥50%) and before/after compositions.
+- How much does a compaction buy? `ow context` `compactions[].at` (when), `deltaTokens`, `reductionPct`/`effective` (≥50%) and before/after compositions.
 - Where does cache hit rate fall? `ow context` `bands[].avgCacheHitRate` per prompt-token band.
 - How much room do skills/instructions take? `ow context` active composition: `synthetic` + `system` share is the v1 proxy (no separate skill bucket; see `notes`).
 - Same work on two sessions/models? `ow compare` normalized `costPerRequest`/`promptTokensPerRequest`/`reasoningShare`/`outputPerPrompt` per side.
@@ -66,6 +66,7 @@ Full behavior: `ow --help`, `ow <command> --help` (verified on the installed bui
 - Cost trend? `ow stats` per-day `byModel`/`byAgent` buckets (`--since`/`--dir` narrow); `stats` `compactions` per day.
 - Skill loads / reload? `ow context` `skillLoads[]` (`afterLastCompaction` = parts after the last compaction `seq`; null when none); `ow skills [--since 7d]` lists per-skill and per-session loads with `parentId`/`rootId`, errors and first/last timestamps (`ow skills <session>` scopes one exact session).
 - Repeats/output volume by agent? `ow digest` `byAgent[]`/`byModel[]`; `ow repeats` group `tokensEst` is the `~` output estimate per command.
+- When did sessions/subagents finish or go idle? `ow sessions --json` and `ow meta <session> --json` carry `idleOutcome` plus `createdAt`/`updatedAt`/`lastIdleAt`/`lastBusyAt`; `ow show <session> --tree --json` adds `idleOutcome`/`lastIdleAt` per node. `lastBusyAt`/`lastIdleAt` are the LAST transitions (overwritten per turn), not durations or a guaranteed first finish time; `updatedAt` is not completion.
 - Success/waste, TTFT? `idleOutcome` (meta, sessions rows); `latency.ttftMsMed` + pooled `byModelTotals` with `--baseline` deltas.
 
 ## Weekly loop (make the number move)
