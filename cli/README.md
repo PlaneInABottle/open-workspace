@@ -120,8 +120,8 @@ The sidecar record carries `messageID` (null for old rows), which keys into Open
 ./ow context <sessionID> [--levels 50k,200k] [--series]
 # two-session delta (b - a), aligned by level crossings (DB only)
 ./ow compare <sessionA> <sessionB>
-# day/model/agent totals over assistant messages (DB only, --since window)
-./ow stats [--since 7d] [--json]
+# day/model/agent totals over assistant messages (DB only, --since/--dir scoped)
+./ow stats [--since 7d] [--dir /path] [--json]
 # weekly loop: compare against last week's stats JSON (absent stays absent)
 ./ow stats --since 7d --baseline <state>/stats/2026-11-26.json
 # skill tool-call loads per skill and per session (DB only; rows carry parentId/rootId)
@@ -261,7 +261,7 @@ how the prompt context grew request by request. Per-request prompt tokens
 are `input + cache.read + cache.write` (Q1); assistants without a token
 input are excluded from every request count and level, never counted as 0.
 The `--json` envelope (schema 1) is `{schema, sessionID, generatedAt, agent,
-models[], parentId, forkSessionId, forkBoundarySeq, skillLoads[{id,count,bytes}], reasoningNativeSession{bytes,chars,parts},
+models[], parentId, forkSessionId, forkBoundarySeq, skillLoads[{id,count,bytes,afterLastCompaction}], reasoningNativeSession{bytes,chars,parts},
 reasoningNativeActive{bytes,chars,parts}, reasoningNative{bytes,chars,parts} (legacy alias of the session scope),
 fixedPrefix{entries[{key,chars,bytes,tokensEst}],totalChars,totalBytes,totalTokensEst,changedMidSession},
 todos{writes,openAtEnd,maxPendingAgeMs}, fanOut{children,depth},
@@ -305,10 +305,12 @@ carries no per-request cost breakdown by cache class. Field definitions:
   0); `tokensEst` stays the round(bytes/4) estimate it always was.
 - `skillLoads[]`: `session_part` tool parts named `skill` grouped by
   `state.input.id`, over the whole part scan (session-wide, not the active
-  window): `{id, count, bytes}` with `bytes` the tool output text bytes
-  (`state.output` plus summed `state.content` texts); skill text never
-  leaves the store. This is separate from the composition `skill` bucket
-  above, which stays empty in v1.
+  window): `{id, count, bytes, afterLastCompaction}` with `bytes` the tool
+  output text bytes (`state.output` plus summed `state.content` texts) and
+  `afterLastCompaction` the count of those parts whose message `seq` is
+  greater than the last compaction's `seq` (null when the session has no
+  compaction). Skill text never leaves the store. This is separate from the
+  composition `skill` bucket above, which stays empty in v1.
 - `forkBoundarySeq`: the seq in the SOURCE session (`forkSessionId`) of
   `fork_boundary.messageID`; null when not a fork or unresolved
   (unresolved forks add a notes entry saying so).
@@ -415,7 +417,7 @@ second session is a usage error (2).
 
 ## Stats (DB only)
 
-`ow stats [--since <window>] [--json]` aggregates assistant messages by day
+`ow stats [--since <window>] [--dir <path>] [--json]` aggregates assistant messages by day
 (UTC, from `session_message.time_created`) in one scan: per day `requests`,
 `promptTokens`, `cacheRead`, `cacheWrite`, `cacheHitRate`, `cost`,
 `outputTokens`, `costKnownRequests` (rows carrying a numeric `$.cost`),
@@ -426,8 +428,11 @@ Model/agent are per-request from the message data (`$.model.id`, `$.agent`),
 so a mid-session model switch attributes correctly; rows without a
 model/agent contribute to the day totals only. `requests` counts every
 assistant row in the window; token sums cover tokened rows only
-(`$.tokens.input` present). `--json` emits
-`{schema: 1, window, rows: [{date, ...bucket, byModel{}, byAgent{}}], totals, byModelTotals{}}`
+(`$.tokens.input` present). `--dir <path>` scopes both assistant and compaction scans to sessions
+whose `session_v2.directory` starts with that prefix (rows with missing directory are excluded);
+JSON echoes the masked `dir` (`null` when absent) and human output appends `dir: <path>` to the
+opening line. `--json` emits
+`{schema: 1, window, dir, rows: [{date, ...bucket, byModel{}, byAgent{}}], totals, byModelTotals{}}`
 plus, with `--baseline <file>`, `baseline{path, delta{totals, byModel[]}}`;
 human output is one compact line per date plus a total line carrying the
 latency/cost-known/compaction summary. Exits: 0 ok,

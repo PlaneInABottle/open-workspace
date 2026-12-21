@@ -471,11 +471,39 @@ describe("audit2/research fields", () => {
     expect(result.code).toBe(0)
     const payload = JSON.parse(result.out) as Record<string, any>
     expect(payload.skillLoads).toEqual([
-      { id: "skill-a", count: 2, bytes: 10 },
-      { id: "skill-b", count: 1, bytes: 1 },
+      { id: "skill-a", count: 2, bytes: 10, afterLastCompaction: null },
+      { id: "skill-b", count: 1, bytes: 1, afterLastCompaction: null },
     ])
     const human = await captureRun(["context", "ses_skills", "--db", dbPath])
     expect(human.out).toContain("skill loads: 3 parts across 2 skills")
+  })
+
+  test("skillLoads afterLastCompaction counts loads after the last compaction seq", async () => {
+    const dbPath = await buildDb()
+    const db = new Database(dbPath)
+    db.run("INSERT INTO session_v2 (id, project_id, slug, directory, version, cost) VALUES ('ses_reload','p','s','/w','v',0)")
+    const msg = db.prepare("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    const M = (id: string, type: string, seq: number, data: unknown) => msg.run(id, "ses_reload", type, seq, 1000 + seq, 0, JSON.stringify(data))
+    M("rl1", "user", 1, { text: "reload task" })
+    M("rl2", "assistant", 2, { agent: "build", model: { id: "model-a" }, ...tokens(100, 5, 0, 0, 0) })
+    M("rl3", "compaction", 3, { reason: "auto", summary: "s", metadata: { keepID: "rl1" } })
+    M("rl4", "assistant", 4, { agent: "build", model: { id: "model-a" }, ...tokens(100, 5, 0, 0, 0) })
+    M("rl5", "assistant", 5, { agent: "build", model: { id: "model-a" }, ...tokens(100, 5, 0, 0, 0) })
+    const part = db.prepare("INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    const P = (mid: string, ord: number, data: unknown) => part.run(mid, "ses_reload", ord, "tool", null, 1000, 0, JSON.stringify(data))
+    P("rl2", 0, { type: "tool", name: "skill", state: { status: "completed", input: { id: "skill-before" }, output: "ab", content: [] } })
+    P("rl4", 0, { type: "tool", name: "skill", state: { status: "completed", input: { id: "skill-after" }, output: "abc", content: [] } })
+    P("rl5", 0, { type: "tool", name: "skill", state: { status: "completed", input: { id: "skill-after" }, output: "abcd", content: [] } })
+    db.close()
+    const result = await captureRun(["context", "ses_reload", "--db", dbPath, "--json"])
+    expect(result.code).toBe(0)
+    const payload = JSON.parse(result.out) as Record<string, any>
+    expect(payload.skillLoads).toEqual([
+      { id: "skill-after", count: 2, bytes: 7, afterLastCompaction: 2 },
+      { id: "skill-before", count: 1, bytes: 2, afterLastCompaction: 0 },
+    ])
+    const human = await captureRun(["context", "ses_reload", "--db", dbPath])
+    expect(human.out).toContain("skill loads: 3 parts across 2 skills (session-wide) \u00b7 2 after last compaction")
   })
 
   test("cost 0 beside real tokens: context costReported false; compare cost deltas null, human says not reported", async () => {

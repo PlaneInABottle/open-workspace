@@ -15,6 +15,8 @@ const buildDb = async (): Promise<string> => {
   const dbPath = join(dir, "opencode.db")
   const db = new Database(dbPath)
   db.run(MSG)
+  db.run("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT)")
+  db.run("INSERT INTO session_v2 (id, directory) VALUES ('ses_s', '/work/app')")
   const msg = db.prepare("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
   const now = Date.now()
   const hourAgo = now - 3_600_000
@@ -59,6 +61,7 @@ describe("ow stats", () => {
     const payload = JSON.parse(result.out) as Record<string, any>
     expect(payload.schema).toBe(1)
     expect(payload.window).toBeNull()
+    expect(payload.dir).toBeNull()
     expect(payload.rows).toHaveLength(3)
     expect(payload.totals.requests).toBe(6)
     const recent = payload.rows.find((r: any) => r.requests === 4)
@@ -113,6 +116,34 @@ describe("ow stats", () => {
     expect(payload.totals.requests).toBe(4)
     expect(payload.window.since).toBe("1d")
     expect(result.err).toContain("window: --since 1d")
+  })
+
+  test("--dir scopes assistant and compaction rows by session_v2 directory prefix", async () => {
+    const dbPath = await buildDb()
+    const db = new Database(dbPath)
+    db.run("INSERT INTO session_v2 (id, directory) VALUES (?, ?)", ["ses_other", "/tmp/other"])
+    const msg = db.prepare("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    const now = Date.now()
+    msg.run("other1", "ses_other", "assistant", 1, now - 1000, 0, JSON.stringify({ agent: "build", model: { id: "model-other" }, cost: 0.1, tokens: { input: 7, output: 1 } }))
+    msg.run("other2", "ses_other", "compaction", 2, now - 900, 0, JSON.stringify({ model: { id: "model-other" } }))
+    db.close()
+    const scoped = await captureRun(["stats", "--dir", "/work", "--db", dbPath, "--json"])
+    expect(scoped.code).toBe(0)
+    const payload = JSON.parse(scoped.out) as Record<string, any>
+    expect(payload.dir).toBe("/work")
+    expect(payload.totals.requests).toBe(6)
+    expect(payload.totals.compactions).toBe(2)
+    expect(JSON.stringify(payload)).not.toContain("model-other")
+    const other = await captureRun(["stats", "--dir", "/tmp/other", "--db", dbPath, "--json"])
+    expect(other.code).toBe(0)
+    const otherPayload = JSON.parse(other.out) as Record<string, any>
+    expect(otherPayload.dir).toBe("/tmp/other")
+    expect(otherPayload.totals.requests).toBe(1)
+    expect(otherPayload.totals.compactions).toBe(1)
+    expect(otherPayload.byModelTotals["model-other"].requests).toBe(1)
+    const human = await captureRun(["stats", "--dir", "/work", "--db", dbPath])
+    expect(human.code).toBe(0)
+    expect(human.out).toContain("dir: /work")
   })
 
   test("baseline: old snapshot pools per-day byModel; missing fields read absent, never 0", async () => {
@@ -179,6 +210,7 @@ describe("ow stats", () => {
     expect(help.code).toBe(0)
     expect(help.out).toContain("usage: ow stats")
     expect(help.out).toContain("--since")
+    expect(help.out).toContain("--dir")
     expect(help.out).toContain("--baseline")
   })
 })

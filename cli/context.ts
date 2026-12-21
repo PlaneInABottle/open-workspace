@@ -117,7 +117,7 @@ export type FanOut = { children: number; depth: number | null }
  * the active window): tool parts named skill grouped by state.input.id;
  * bytes is tool output text bytes (state.output + state.content texts);
  * text never emitted. id is null when a part carried no input id. */
-export type SkillLoad = { id: string | null; count: number; bytes: number }
+export type SkillLoad = { id: string | null; count: number; bytes: number; afterLastCompaction: number | null }
 
 export type SessionAnalysis = {
   sessionID: string
@@ -284,7 +284,7 @@ export const analyzeSessionDetailed = (options: {
       "series cost is per-request $.cost when present; no cache-write cost share is reported because the store carries no per-request cost breakdown by cache class",
       "totals.fixedPrefixCarriedTokens = fixedPrefix.totalTokensEst x assistantRequests (tokened requests); totals.fixedPrefixShareOfPrompt = carried/promptTokens (null when promptTokens is 0); tokensEst stays an estimate (round(bytes/4))",
       "totals.costReported is false when cost is exactly 0 beside real token usage (same rule as meta.costReported): the provider reported no price, so cost 0 is not a free run",
-      "skillLoads rolls up session_part tool parts named skill by state.input.id over the whole session (session-wide part scan, not the active window); bytes are tool output text bytes (state.output + state.content texts); skill text is never emitted",
+      "skillLoads rolls up session_part tool parts named skill by state.input.id over the whole session (session-wide part scan, not the active window); bytes are tool output text bytes (state.output + state.content texts); skill text is never emitted; afterLastCompaction counts those parts with message seq greater than the last compaction seq (null when there is no compaction)",
       "forkBoundarySeq is the seq in the source session of fork_boundary.messageID (null when not a fork or unresolved; unresolved forks say so here)"
     ]
     const idToSeq = new Map<string, number>()
@@ -307,6 +307,7 @@ export const analyzeSessionDetailed = (options: {
       return start
     }
     const lastCompaction = compactionMsgs.length > 0 ? compactionMsgs[compactionMsgs.length - 1] : null
+    const lastCompactionSeq = lastCompaction ? lastCompaction.seq : null
     const activeFrom = lastCompaction ? (keepSeqOf(lastCompaction) ?? lastCompaction.seq) : firstSeq
     const seqToTime = new Map<number, unknown>()
     for (const m of msgs) seqToTime.set(m.seq, m.time_created)
@@ -332,7 +333,7 @@ export const analyzeSessionDetailed = (options: {
       }
     }
     const toolOverflow: ToolOverflow = { parts: 0, truncatedParts: 0, capHits: 0, outputPaths: 0 }
-    const skillMap = new Map<string | null, { id: string | null; count: number; bytes: number }>()
+    const skillMap = new Map<string | null, { id: string | null; count: number; bytes: number; afterLastCompaction: number }>()
     let todoWrites = 0
     let todoOpenAtEnd: number | null = null
     const todoOpenSpan = new Map<string, { first: number; last: number }>()
@@ -394,9 +395,10 @@ export const analyzeSessionDetailed = (options: {
           if (toolBytes > 51200) toolOverflow.capHits += 1
           if (r.toolName === "skill") {
             const skillKey = typeof r.skillId === "string" && r.skillId.length > 0 ? maskText(r.skillId) : null
-            const cur = skillMap.get(skillKey) ?? { id: skillKey, count: 0, bytes: 0 }
+            const cur = skillMap.get(skillKey) ?? { id: skillKey, count: 0, bytes: 0, afterLastCompaction: 0 }
             cur.count += 1
             cur.bytes += toolBytes
+            if (lastCompactionSeq !== null && r.seq > lastCompactionSeq) cur.afterLastCompaction += 1
             skillMap.set(skillKey, cur)
           }
           push(r.seq, "tool", toolBytes, toolChars, typeof r.toolName === "string" && r.toolName ? maskText(r.toolName) : "unknown")
@@ -843,7 +845,12 @@ export const analyzeSessionDetailed = (options: {
       .sort((a, b) => b.bytes - a.bytes || a.tool.localeCompare(b.tool))
       .slice(0, 10)
 
-    const skillLoads: SkillLoad[] = [...skillMap.values()].sort((a, b) => b.count - a.count || b.bytes - a.bytes || ((a.id ?? "") < (b.id ?? "") ? -1 : (a.id ?? "") > (b.id ?? "") ? 1 : 0))
+    const skillLoads: SkillLoad[] = [...skillMap.values()].map((entry) => ({
+      id: entry.id,
+      count: entry.count,
+      bytes: entry.bytes,
+      afterLastCompaction: lastCompactionSeq === null ? null : entry.afterLastCompaction,
+    })).sort((a, b) => b.count - a.count || b.bytes - a.bytes || ((a.id ?? "") < (b.id ?? "") ? -1 : (a.id ?? "") > (b.id ?? "") ? 1 : 0))
     const inputTokensTotal = tokened.reduce((s, a) => s + (a.input ?? 0), 0)
     const outputTokensTotal = tokened.reduce((s, a) => s + (a.output ?? 0), 0)
     const reasoningTokensTotal = tokened.reduce((s, a) => s + (a.reasoning ?? 0), 0)
@@ -969,7 +976,9 @@ export const formatContext = (analysis: SessionAnalysis): string => {
   if (analysis.forkBoundarySeq !== null && analysis.forkBoundarySeq !== undefined) lines.push("fork boundary: seq " + analysis.forkBoundarySeq + " in source " + (analysis.forkSessionId ?? "?"))
   if ((analysis.skillLoads?.length ?? 0) > 0) {
     const skillTotal = (analysis.skillLoads ?? []).reduce((s, x) => s + x.count, 0)
-    lines.push("skill loads: " + skillTotal + " parts across " + analysis.skillLoads.length + " skills (session-wide)")
+    const afterCompaction = (analysis.skillLoads ?? []).reduce((s, x) => s + (x.afterLastCompaction ?? 0), 0)
+    const compactionNote = analysis.compactions.length > 0 ? ` · ${afterCompaction} after last compaction` : ""
+    lines.push("skill loads: " + skillTotal + " parts across " + analysis.skillLoads.length + " skills (session-wide)" + compactionNote)
   }
   if (analysis.fixedPrefix.entries.length > 0) {
     const fp = analysis.fixedPrefix

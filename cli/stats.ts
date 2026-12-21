@@ -1,6 +1,7 @@
 /** ow stats: DB-only day/model/agent aggregates over assistant messages.
  * One scan of session_message (type=assistant, optional --since window on
- * time_created); model/agent come from the message data itself (per-request
+ * time_created and optional --dir session_v2.directory prefix filter);
+ * model/agent come from the message data itself (per-request
  * attribution, no session_v2 join). Token sums cover tokened rows only
  * (rows with a $.tokens.input); requests counts every assistant row in the
  * window. Rows without a model/agent contribute to the day totals only. */
@@ -107,7 +108,7 @@ export type StatsResult =
   | { ok: true; rows: StatsRow[]; totals: StatsBucket; byModelTotals: Record<string, StatsBucket> }
   | { ok: false; reason: string | null }
 
-export const statsOf = (options: { dbPath?: string; sinceMs?: number | null; now?: number } = {}): StatsResult => {
+export const statsOf = (options: { dbPath?: string; sinceMs?: number | null; now?: number; dir?: string } = {}): StatsResult => {
   let db: InstanceType<typeof Database>
   try {
     db = new Database(options.dbPath ?? DEFAULT_DB_PATH, { readonly: true })
@@ -117,8 +118,12 @@ export const statsOf = (options: { dbPath?: string; sinceMs?: number | null; now
   try {
     const now = options.now ?? Date.now()
     const cutoff = options.sinceMs ? now - options.sinceMs : null
-    const where = cutoff !== null ? "WHERE type = 'assistant' AND time_created >= ?" : "WHERE type = 'assistant'"
-    const args = cutoff !== null ? [cutoff] : []
+    const dir = options.dir !== undefined ? options.dir : null
+    const filters = ["type = 'assistant'"]
+    const args: (number | string)[] = []
+    if (cutoff !== null) { filters.push("time_created >= ?"); args.push(cutoff) }
+    if (dir !== null) { filters.push("session_id IN (SELECT id FROM session_v2 WHERE substr(directory, 1, ?) = ?)"); args.push(dir.length, dir) }
+    const where = "WHERE " + filters.join(" AND ")
     const sql = "SELECT time_created AS t, json_extract(data,'$.tokens.input') AS tin, json_extract(data,'$.tokens.output') AS tout, COALESCE(json_extract(data,'$.tokens.cache.read'), json_extract(data,'$.tokens.cacheRead'), 0) AS tread, COALESCE(json_extract(data,'$.tokens.cache.write'), json_extract(data,'$.tokens.cacheWrite'), 0) AS twrite, json_extract(data,'$.cost') AS mcost, json_extract(data,'$.model.id') AS modelId, json_extract(data,'$.agent') AS magent, json_extract(data,'$.time.created') AS tcCreated, json_extract(data,'$.time.firstToken') AS tcFirst, json_extract(data,'$.time.streamed') AS tcStreamed, json_extract(data,'$.time.completed') AS tcCompleted FROM session_message " + where + " ORDER BY time_created ASC"
     const rows = db.query(sql).all(...args) as { t: unknown; tin: unknown; tout: unknown; tread: unknown; twrite: unknown; mcost: unknown; modelId: unknown; magent: unknown; tcCreated: unknown; tcFirst: unknown; tcStreamed: unknown; tcCompleted: unknown }[]
     const days = new Map<string, { acc: Acc; byModel: Map<string, Acc>; byAgent: Map<string, Acc> }>()
@@ -180,7 +185,10 @@ export const statsOf = (options: { dbPath?: string; sinceMs?: number | null; now
     // Compactions: one light scan (type=compaction in the same window); = (a: [string, Acc], b: [string, Acc]): number => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
     // day attribution by time_created, model attribution when carried.
     try {
-      const cWhere = cutoff !== null ? "WHERE type = 'compaction' AND time_created >= ?" : "WHERE type = 'compaction'"
+      const cParts = ["type = 'compaction'"]
+      if (cutoff !== null) cParts.push("time_created >= ?")
+      if (dir !== null) cParts.push("session_id IN (SELECT id FROM session_v2 WHERE substr(directory, 1, ?) = ?)")
+      const cWhere = "WHERE " + cParts.join(" AND ")
       const cRows = db.query("SELECT time_created AS t, json_extract(data,'$.model.id') AS modelId, json_extract(data,'$.agent') AS magent FROM session_message " + cWhere).all(...args) as { t: unknown; modelId: unknown; magent: unknown }[]
       for (const row of cRows) {
         const t = numOr(row.t)
@@ -321,10 +329,11 @@ export const statsBaselineDelta = (current: Extract<StatsResult, { ok: true }>, 
   return { totals, byModel }
 }
 
-export const toStatsJson = (result: Extract<StatsResult, { ok: true }>, window: SinceWindow | null, baseline: StatsBaseline | null = null): Record<string, unknown> => {
+export const toStatsJson = (result: Extract<StatsResult, { ok: true }>, window: SinceWindow | null, baseline: StatsBaseline | null = null, dir: string | null = null): Record<string, unknown> => {
   const payload: Record<string, unknown> = {
     schema: STATS_SCHEMA,
     window,
+    dir: dir === null ? null : maskText(dir),
     rows: result.rows,
     totals: result.totals,
     byModelTotals: result.byModelTotals,
@@ -337,9 +346,9 @@ const pctText = (value: number | null): string => (value === null ? "n/a" : `${(
 const costText = (value: number | null): string => (value === null ? "n/a" : "$" + value.toFixed(4))
 const bucketText = (label: string, b: StatsBucket): string => label + ": " + b.requests + " req · prompt " + b.promptTokens + " tok · hit " + pctText(b.cacheHitRate) + " · out " + b.outputTokens + " tok · cost " + costText(b.cost)
 
-export const formatStats = (result: Extract<StatsResult, { ok: true }>, window: SinceWindow | null, baseline: StatsBaseline | null = null): string => {
+export const formatStats = (result: Extract<StatsResult, { ok: true }>, window: SinceWindow | null, baseline: StatsBaseline | null = null, dir: string | null = null): string => {
   const lines: string[] = []
-  lines.push(window === null ? "stats: window: all" : `stats: window: --since ${window.since} (cutoff ${window.cutoff})`)
+  lines.push((window === null ? "stats: window: all" : `stats: window: --since ${window.since} (cutoff ${window.cutoff})`) + (dir === null ? "" : ` \u00b7 dir: ${maskText(dir)}`))
   if (result.rows.length === 0) lines.push("  no assistant requests in window")
   for (const row of result.rows) lines.push("  " + bucketText(row.date, row))
   const totals = result.totals

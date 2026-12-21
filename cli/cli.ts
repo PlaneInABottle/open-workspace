@@ -100,7 +100,7 @@ export const helpText = (): string =>
     "                                context growth by request: compaction before/after, level crossings, cache bands (DB only)",
     "  compare <sessionA> <sessionB> [--levels 50k,200k] [--json]",
     "                                two-session delta (b - a), aligned by level crossings (DB only)",
-    "  stats [--since 1d] [--json]         DB-only day/model/agent totals: requests, prompt/cache tokens, hit rate, cost, output (no session argument)",
+    "  stats [--since 1d] [--dir] [--json]  DB-only day/model/agent totals: requests, prompt/cache tokens, hit rate, cost, output (no session argument)",
     "  skills [session] [--since] [--dir] [--json]   DB-only skill tool-call loads: per-skill and per-session rollups, errors, root grouping",
     "  version [--json]  installed build identity: version + sidecar sha/time (read-only)",
     "",
@@ -192,7 +192,7 @@ export const VERB_HELP: Record<string, string[]> = {
   ],
   stats: [
     "DB only: one scan of assistant messages grouped by day (UTC) with per-model and per-agent buckets inside each day row",
-    "flags: --since 30m|3h|1d|1w (window on message time_created), --db <path>, --json, --baseline <file> (previous stats --json; prints total + byModel deltas)",
+    "flags: --since 30m|3h|1d|1w (window on message time_created), --dir <path> (session_v2.directory prefix filter; missing directory excluded), --db <path>, --json, --baseline <file> (previous stats --json; prints total + byModel deltas)",
     "requests counts every assistant row in the window; token sums cover tokened rows only; model/agent are per-request from message data",
     "--baseline compares the same schema; a field it lacks reads 'absent', never 0; schema mismatch exits 2",
     "exits: 0 ok, 1 unreadable store or baseline file, 2 usage",
@@ -681,13 +681,13 @@ export const run = async (argv: string[]): Promise<number> => {
   // aggregates over assistant messages in an optional --since window.
   if (command === "stats") {
     for (const key of Object.keys(flags)) {
-      if (!["--since", "--db", "--json", "--baseline"].includes(key)) {
+      if (!["--since", "--dir", "--db", "--json", "--baseline"].includes(key)) {
         console.error(`ow: ${maskText(key)} cannot be used with stats`)
         return 2
       }
     }
     if (positional !== undefined) {
-      console.error("ow: stats takes no <session> argument (usage: ow stats [--since <window>] [--json])")
+      console.error("ow: stats takes no <session> argument (usage: ow stats [--since <window>] [--dir <path>] [--json])")
       return 2
     }
     const sinceRaw = flag(flags, "--since")
@@ -695,7 +695,8 @@ export const run = async (argv: string[]): Promise<number> => {
     const now = Date.now()
     const window = sinceWindow(sinceRaw, sinceMs, now)
     if (window !== null) warn(windowNotice(window))
-    const result = statsOf({ dbPath, sinceMs, now })
+    const dir = flag(flags, "--dir")
+    const result = statsOf({ dbPath, sinceMs, now, dir })
     const baselinePath = flag(flags, "--baseline")
     let baselineRecord: Record<string, unknown> | null = null
     if (baselinePath !== undefined) {
@@ -715,8 +716,8 @@ export const run = async (argv: string[]): Promise<number> => {
       return 1
     }
     const baseline = baselineRecord === null || baselinePath === undefined ? null : { path: baselineLabel(baselinePath), delta: statsBaselineDelta(result, baselineRecord) }
-    if (json) console.log(JSON.stringify(toStatsJson(result, window, baseline)))
-    else console.log(formatStats(result, window, baseline))
+    if (json) console.log(JSON.stringify(toStatsJson(result, window, baseline, dir ?? null)))
+    else console.log(formatStats(result, window, baseline, dir ?? null))
     return 0
   }
 

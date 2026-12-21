@@ -2,7 +2,7 @@
 
 Keep your own coding agent. OpenWorkspace shows what it actually did — locally, without replacing your harness.
 
-- **`ow` CLI** — read-only session observer (`sessions`, `show`, `meta`, `reads`, `last`, `repeats`, `retries`, `digest`, `skills`, `doctor`, `version`).
+- **`ow` CLI** — read-only session observer and analyzer (`sessions`, `show`, `meta`, `reads`, `last`, `repeats`, `retries`, `digest`, `context`, `compare`, `stats`, `skills`, `doctor`, `version`).
 
 **Source preview — no packaged release yet.** `ow` is bun-only and built manually. This is not a Node-free installer.
 
@@ -25,6 +25,9 @@ ln -sf "$PWD/cli/ow" ~/.local/bin/ow  # put it on PATH
 ow doctor                             # health: log growing, hooks firing, db readable
 ow sessions                           # what ran, where, how much
 ow show <session> [--tree]            # grouped task view, incl. subagent sessions
+ow context <session>                  # context growth, compactions, cache bands
+ow stats --since 7d                   # day/model/agent totals / cost trend
+ow skills --since 7d                  # skill tool-call loads per skill/session
 ow show <session> --json              # stable machine output (English keys)
 ```
 
@@ -38,7 +41,7 @@ ow show <session> --json              # stable machine output (English keys)
 
 ## What works
 
-- **`ow` observer:** session inventory, grouped task view with subagent trees, file reads, cost/tokens and JSON output — read-only over OpenCode's session store.
+- **`ow` observer/analyzer:** session inventory, grouped task views with subagent trees, file reads, repeats/retries/digest aggregates, per-request context growth with compactions and cache bands, two-session comparison, day/model/agent and skill-load totals plus cost/tokens and JSON output — read-only over OpenCode's session store.
 - **Consumer skills (3):** `ow`, `setup-ow`, `update`, snapshotted per client.
 
 ## Consumer skill distribution
@@ -47,7 +50,7 @@ ow show <session> --json              # stable machine output (English keys)
 
 ## Security boundary
 
-The CLI reads application checkouts but never writes them and never reads secret values — only key names. Secret-shaped values are masked everywhere by construction. Registration-style metadata may still be confidential; skill results are visible to your assistant and may be sent to its model provider. Test coverage is a baseline, not a security audit.
+The CLI reads OpenCode's session store (shell log + intent DB) and build sidecar read-only; it never writes application checkouts. Recorded commands may contain secret-shaped text, which readers mask everywhere by construction. Registration-style metadata may still be confidential; skill results are visible to your assistant and may be sent to its model provider. Test coverage is a baseline, not a security audit.
 
 ## Verify
 
